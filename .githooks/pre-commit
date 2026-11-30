@@ -1,0 +1,9 @@
+#!/usr/bin/env bash
+# Refuse commits on main: every change goes through a feature branch and a PR.
+# Enable once per clone with: git config core.hooksPath .githooks
+branch="$(git symbolic-ref --short HEAD 2>/dev/null)"
+if [ "$branch" = "main" ]; then
+  echo "pre-commit: direct commits to main are not allowed." >&2
+  echo "Create a feature branch first: git switch -c <milestone>-<topic>" >&2
+  exit 1
+fi
