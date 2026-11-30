@@ -13,6 +13,7 @@ from datetime import datetime
 from typing import Any, Protocol
 
 from underwriting.domain.models import ClaimRecord, CreditReport, PropertyReport
+from underwriting.observability.trace_event import TraceEvent
 
 
 @dataclass(frozen=True, slots=True)
@@ -64,3 +65,9 @@ class ClaimsHistory(Protocol):
 
 class PropertyData(Protocol):
     def property_report(self, postcode: str) -> PropertyReport | None: ...
+
+
+class TraceSink(Protocol):
+    """Where trace events go: a JSONL file in production, a list in tests."""
+
+    def emit(self, event: TraceEvent) -> None: ...

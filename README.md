@@ -22,9 +22,12 @@ Needs `ANTHROPIC_API_KEY` in `.env`. Each run makes real, billed model calls (ab
 
 ```bash
 uw run --step intake data/applications/app_001_low_risk.json
+uw run --step enrichment --show-trace data/applications/app_001_low_risk.json
 ```
 
-The output shows the extracted profile with the national ID masked, the token counts and the cost.
+`--step intake` runs the intake agent alone and prints the extracted profile (national ID masked), the token counts and the cost.
+
+`--step enrichment` runs intake, then enrichment on intake's output, with every agent call traced. Each run appends its trace events to `traces/<application_id>.jsonl` (change with `--trace-dir`). `--show-trace` also prints the trace as a table: agent, status, duration, tokens, cost, and the masked input and output of each step.
 
 ## Checks
 
@@ -47,13 +50,16 @@ pip-audit --skip-editable
 | `src/underwriting/agents/` | The agents: typed message in, typed message out, LLM injected. |
 | `src/underwriting/prompts/` | Versioned prompts and output schemas. |
 | `src/underwriting/adapters/` | Edge code. `anthropic_llm.py` is the only module that imports the Anthropic SDK. |
-| `src/underwriting/observability/` | Pricing, usage recording and identifier masking. |
+| `src/underwriting/pipeline/` | The orchestrator: runs the agents in order and traces each call. |
+| `src/underwriting/observability/` | Trace schema, tracer and renderer, pricing, usage recording and identifier masking. |
 | `src/underwriting/cli.py` | `uw` entry point, the only place real dependencies are wired. |
 | `data/applications/` | Mock applications. |
 | `tests/eval/` | Slow, paid tests against the real model, deselected by default (`pytest -m slow -rs tests/eval`). |
 | `tests/unit/` | Fast AAA unit tests with fakes. |
+| `tests/integration/` | Agents wired through the real orchestrator and tracer, with a scripted model. |
 | `tests/test_style_guard.py` | Fails the build if a test breaks the AAA rules or the core imports an edge. |
 | `docs/adr/` | Architecture decision records. |
+| `docs/ARCHITECTURE.md` | How the pipeline works, file by file, with a changelog per milestone. |
 
 ## Contributing
 
