@@ -1,0 +1,29 @@
+def run_case(application: RawApplication, deps: PipelineDeps, tracer: Tracer) -> CaseResult:
+    """Run all four agents in order and return the case outcome. Never raises for a step failure.
+
+    Each local variable below is this case's short-term memory (ADR-0001): it is
+    created here, handed forward as a frozen message and discarded on return, so
+    nothing can carry over into the next case.
+
+    If any step escalates, the case is referred to a human at once: the later
+    agents are never called, so no risk score or decision is invented for a step
+    that failed (rubric: no silent wrong answer). The escalation is traced.
+    """
+    try:
+        case = run_intake_and_enrichment(application, deps, tracer)
+        assessment = run_risk_scoring(case, deps, tracer)
+        recommendation = run_recommendation(assessment, case, deps, tracer)
+    except StepEscalatedError as escalated:
+        tracer.record_escalation(escalated.step, escalated.attempts, escalated.error)
+        return CaseResult(
+            application_id=application.application_id,
+            decision=Decision.REFER_TO_HUMAN,
+            escalation=Escalation(
+                step=escalated.step, attempts=escalated.attempts, error=escalated.error
+            ),
+        )
+    return CaseResult(
+        application_id=application.application_id,
+        decision=recommendation.decision,
+        recommendation=recommendation,
+    )

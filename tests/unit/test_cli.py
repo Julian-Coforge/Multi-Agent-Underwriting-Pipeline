@@ -6,7 +6,7 @@ from pathlib import Path
 
 import pytest
 
-from tests.fakes import FakeClock, ScriptedLLM
+from tests.fakes import FakeClock, RecordingSleeper, ScriptedLLM
 from tests.samples import ENRICHMENT_REPLY, RECOMMENDATION_REPLY, RISK_REPLY
 from underwriting.cli import (
     EXIT_OK,
@@ -16,7 +16,7 @@ from underwriting.cli import (
     main,
     run_intake,
 )
-from underwriting.domain.errors import TransientError
+from underwriting.domain.errors import PermanentError, TransientError
 from underwriting.domain.models import RawApplication
 
 APPLICATION = RawApplication(
@@ -102,6 +102,9 @@ def test_main_without_command_exits_with_usage_error() -> None:
 
 
 # ---------- traced enrichment step ----------
+TIMEOUTS: list[str | Exception] = [TransientError("APITimeoutError") for _ in range(3)]
+
+
 def _run_enrichment_step(
     tmp_path: Path, script: list[str | Exception], *flags: str
 ) -> tuple[int, str]:
@@ -113,6 +116,7 @@ def _run_enrichment_step(
         out=out,
         clock=FakeClock(),
         new_trace_id=lambda: "trace-1",
+        sleeper=RecordingSleeper(),
     )
     return code, out.getvalue()
 
@@ -148,9 +152,21 @@ def test_main_enrichment_step_without_flag_prints_no_table(tmp_path: Path) -> No
 
 
 def test_main_enrichment_step_transient_failure_returns_exit_code(tmp_path: Path) -> None:
-    script: list[str | Exception] = [EXTRACTION, TransientError("APITimeoutError")]
+    script: list[str | Exception] = [EXTRACTION, *TIMEOUTS]
 
     assert _run_enrichment_step(tmp_path, script)[0] == EXIT_TRANSIENT_FAILURE
+
+
+def test_main_enrichment_permanent_error_returns_permanent_exit_code(tmp_path: Path) -> None:
+    script: list[str | Exception] = [EXTRACTION, PermanentError("bad request")]
+
+    assert _run_enrichment_step(tmp_path, script)[0] == EXIT_PERMANENT_FAILURE
+
+
+def test_main_enrichment_escalation_explains_the_stop(tmp_path: Path) -> None:
+    script: list[str | Exception] = [EXTRACTION, *TIMEOUTS]
+
+    assert "enrichment escalated after 3 attempt(s)" in _run_enrichment_step(tmp_path, script)[1]
 
 
 def test_main_enrichment_step_permanent_failure_returns_exit_code(tmp_path: Path) -> None:
@@ -158,7 +174,7 @@ def test_main_enrichment_step_permanent_failure_returns_exit_code(tmp_path: Path
 
 
 def test_main_enrichment_step_failure_still_shows_failed_span(tmp_path: Path) -> None:
-    script: list[str | Exception] = [EXTRACTION, TransientError("APITimeoutError")]
+    script: list[str | Exception] = [EXTRACTION, *TIMEOUTS]
 
     output = _run_enrichment_step(tmp_path, script, "--show-trace")[1]
 
@@ -182,6 +198,7 @@ def _run_full(tmp_path: Path, script: list[str | Exception], *flags: str) -> tup
         out=out,
         clock=FakeClock(),
         new_trace_id=lambda: "trace-1",
+        sleeper=RecordingSleeper(),
     )
     return code, out.getvalue()
 
@@ -206,10 +223,43 @@ def test_main_full_pipeline_writes_four_trace_lines(tmp_path: Path) -> None:
     assert len(lines) == 4
 
 
-def test_main_full_pipeline_failure_returns_transient_exit_code(tmp_path: Path) -> None:
-    script: list[str | Exception] = [EXTRACTION, ENRICHMENT_REPLY, TransientError("timeout")]
+ESCALATING_SCRIPT: list[str | Exception] = [EXTRACTION, ENRICHMENT_REPLY, *TIMEOUTS]
 
-    assert _run_full(tmp_path, script)[0] == EXIT_TRANSIENT_FAILURE
+
+def test_main_full_pipeline_escalation_still_exits_ok(tmp_path: Path) -> None:
+    assert _run_full(tmp_path, ESCALATING_SCRIPT)[0] == EXIT_OK
+
+
+def test_main_full_pipeline_escalation_prints_referral(tmp_path: Path) -> None:
+    assert '"decision": "refer_to_human"' in _run_full(tmp_path, ESCALATING_SCRIPT)[1]
+
+
+def test_main_full_pipeline_escalation_prints_no_risk_score(tmp_path: Path) -> None:
+    assert "risk_score" not in _run_full(tmp_path, ESCALATING_SCRIPT, "--show-trace")[1]
+
+
+def test_main_injected_faults_below_limit_recover(tmp_path: Path) -> None:
+    output = _run_full(tmp_path, FULL_SCRIPT, "--show-trace", "--inject-fault", "risk_scoring=2")[1]
+
+    assert '"decision": "approve"' in output
+
+
+def test_main_injected_faults_at_limit_escalate(tmp_path: Path) -> None:
+    script: list[str | Exception] = [EXTRACTION, ENRICHMENT_REPLY]
+
+    output = _run_full(tmp_path, script, "--show-trace", "--inject-fault", "risk_scoring=3")[1]
+
+    assert "escalated" in output
+
+
+def test_main_rejects_unknown_fault_step(tmp_path: Path) -> None:
+    with pytest.raises(SystemExit):
+        _run_full(tmp_path, FULL_SCRIPT, "--inject-fault", "pricing=1")
+
+
+def test_main_rejects_fault_without_count(tmp_path: Path) -> None:
+    with pytest.raises(SystemExit):
+        _run_full(tmp_path, FULL_SCRIPT, "--inject-fault", "risk_scoring")
 
 
 # ---------- report ----------

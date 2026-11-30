@@ -6,7 +6,7 @@ from typing import Any
 import pytest
 
 from tests.fakes import FakeClock, InMemoryTraceSink, ScriptedLLM
-from underwriting.domain.errors import TransientError
+from underwriting.domain.errors import PermanentError, TransientError, UnderwritingError
 from underwriting.observability.trace_event import TraceEvent, TraceStatus
 from underwriting.observability.tracer import Tracer
 from underwriting.ports import LLMClient, LLMRequest
@@ -162,3 +162,73 @@ def test_span_failure_after_a_response_keeps_paid_tokens() -> None:
     event = _failed_event(ScriptedLLM(["{}"], input_tokens=500, output_tokens=50), _call_then_fail)
 
     assert event.tokens.total == 550
+
+
+# ---------- retries and escalation (M7) ----------
+def _retryable_event(error: Exception) -> TraceEvent:
+    tracer = _tracer()
+
+    def fail(llm: LLMClient) -> str:
+        raise error
+
+    with contextlib.suppress(UnderwritingError):
+        tracer.span(
+            step="risk_scoring",
+            agent="risk_scoring_agent",
+            llm=ScriptedLLM([]),
+            run=fail,
+            input_summary={},
+            summarise=_summary,
+            attempt=1,
+            retry_follows=True,
+        )
+    return tracer.events[0]
+
+
+def _escalation_event() -> TraceEvent:
+    tracer = _tracer()
+    tracer.record_escalation("risk_scoring", 3, "TransientError: APITimeoutError")
+    return tracer.events[0]
+
+
+ESCALATION_EVENT = _escalation_event()
+
+
+def test_transient_failure_with_retry_following_is_marked_retry() -> None:
+    assert _retryable_event(TransientError("timeout")).status is TraceStatus.RETRY
+
+
+def test_permanent_failure_is_failed_even_if_retries_remain() -> None:
+    assert _retryable_event(PermanentError("bad request")).status is TraceStatus.FAILED
+
+
+def test_escalation_event_is_marked_escalated() -> None:
+    assert ESCALATION_EVENT.status is TraceStatus.ESCALATED
+
+
+def test_escalation_event_comes_from_the_orchestrator() -> None:
+    assert ESCALATION_EVENT.agent == "orchestrator"
+
+
+def test_escalation_event_input_names_failed_step_and_attempts() -> None:
+    assert ESCALATION_EVENT.input == {"failed_step": "risk_scoring", "attempts": 3}
+
+
+def test_escalation_event_output_is_refer_to_human() -> None:
+    assert ESCALATION_EVENT.output == {"decision": "refer_to_human"}
+
+
+def test_escalation_event_costs_nothing() -> None:
+    assert ESCALATION_EVENT.cost_usd == 0.0
+
+
+def test_escalation_event_carries_the_error() -> None:
+    assert ESCALATION_EVENT.error == "TransientError: APITimeoutError"
+
+
+def test_escalation_event_is_emitted_to_sink() -> None:
+    sink = InMemoryTraceSink()
+
+    _tracer(sink).record_escalation("intake", 1, "PermanentError: bad")
+
+    assert len(sink.events) == 1
