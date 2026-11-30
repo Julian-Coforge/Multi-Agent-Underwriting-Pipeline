@@ -1,14 +1,12 @@
 """Intake agent: RawApplication in, ApplicantProfile out (ADR-0001)."""
 
-import json
-from typing import Any
-
-from pydantic import ValidationError
-
-from underwriting.domain.errors import PermanentError, TransientError
+from underwriting.agents._output import parse_json_object, validate_output
+from underwriting.domain.errors import PermanentError
 from underwriting.domain.models import ApplicantProfile, RawApplication
 from underwriting.ports import LLMClient, LLMRequest
 from underwriting.prompts import intake as prompt
+
+AGENT = "intake"
 
 
 def build_intake_request(application: RawApplication) -> LLMRequest:
@@ -24,16 +22,6 @@ def build_intake_request(application: RawApplication) -> LLMRequest:
     )
 
 
-def _parse_json(content: str) -> dict[str, Any]:
-    try:
-        data = json.loads(content)
-    except json.JSONDecodeError as error:
-        raise TransientError(f"intake: model returned invalid JSON: {error}") from error
-    if not isinstance(data, dict):
-        raise TransientError("intake: model returned JSON that is not an object")
-    return data
-
-
 def intake_agent(application: RawApplication, llm: LLMClient) -> ApplicantProfile:
     """Extract a validated applicant profile from a raw application.
 
@@ -43,15 +31,12 @@ def intake_agent(application: RawApplication, llm: LLMClient) -> ApplicantProfil
     fix it); output that fails validation is transient (a retry may succeed).
     """
     response = llm.complete(build_intake_request(application))
-    data = _parse_json(response.content)
+    data = parse_json_object(response.content, AGENT)
 
     missing = data.pop("missing_fields", [])
     if missing:
-        raise PermanentError(f"intake: application is missing required fields: {missing}")
+        raise PermanentError(f"{AGENT}: application is missing required fields: {missing}")
 
-    try:
-        return ApplicantProfile.model_validate(
-            {**data, "application_id": application.application_id}
-        )
-    except ValidationError as error:
-        raise TransientError(f"intake: model output failed validation: {error}") from error
+    return validate_output(
+        ApplicantProfile, {**data, "application_id": application.application_id}, AGENT
+    )
