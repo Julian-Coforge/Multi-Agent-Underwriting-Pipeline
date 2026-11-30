@@ -32,3 +32,25 @@ def test_validate_output_returns_model() -> None:
 def test_validate_output_invalid_data_raises_transient_error() -> None:
     with pytest.raises(TransientError, match="test: model output failed validation"):
         validate_output(CreditReport, {"credit_band": "Z", "defaults_last_5_years": 0}, "test")
+
+
+def _validation_error_message(data: dict[str, object]) -> str:
+    try:
+        validate_output(CreditReport, data, "test")
+    except TransientError as error:
+        return str(error)
+    return ""
+
+
+def test_validate_output_error_names_the_failing_field() -> None:
+    message = _validation_error_message({"credit_band": "Z", "defaults_last_5_years": 0})
+
+    assert "credit_band:" in message
+
+
+def test_validate_output_error_does_not_echo_input_values() -> None:
+    secret = "123-45-6789"
+
+    message = _validation_error_message({"credit_band": secret, "defaults_last_5_years": 0})
+
+    assert secret not in message

@@ -2,7 +2,7 @@
 
 This is a living document. It explains how the underwriting pipeline works, what each file and function does, and what changed in each milestone. Every milestone PR updates it. For the reasons behind decisions, see [PLAN.md](PLAN.md) and the ADRs in [adr/](adr/).
 
-**Current state (end of M2):** all four agents exist and work on their own. They are not yet joined into one pipeline. That happens in M4. Only the intake agent can be run from the command line so far.
+**Current state (end of M3):** all four agents exist. Intake and enrichment are connected by the orchestrator, and every agent call is traced to a JSONL file and an optional console table. Risk scoring and recommendation join the pipeline in M4.
 
 ---
 
@@ -43,6 +43,55 @@ Every agent follows the same five steps:
 
 The recommendation agent adds a sixth step: the **policy guard** checks the decision against the score.
 
+### How a traced run flows (M3)
+
+```mermaid
+sequenceDiagram
+    participant CLI as cli.py
+    participant O as orchestrator
+    participant T as Tracer
+    participant A as agent
+    participant L as LLM (via UsageRecorder)
+    participant S as JsonlTraceSink
+    CLI->>O: run_intake_and_enrichment(application, deps, tracer)
+    O->>T: span(step="intake", run=intake_agent, ...)
+    T->>A: run(recorder)
+    A->>L: complete(request)
+    L-->>A: response (tokens, model)
+    A-->>T: ApplicantProfile (or an error)
+    T->>S: emit(TraceEvent ok / failed)
+    T-->>O: ApplicantProfile (or re-raise)
+    O->>T: span(step="enrichment", ...) and the same again
+    O-->>CLI: EnrichedCase
+    CLI->>CLI: print summary, render_trace(tracer.events)
+```
+
+1. The CLI creates one `Tracer` per case, with a new `trace_id` (a UUID), a `JsonlTraceSink` and a `SystemClock`.
+2. The orchestrator calls `tracer.span(...)` once per agent. It gives the span the step name, the agent, a function that runs the agent, a masked summary of the input, and a function that summarises the output.
+3. The tracer wraps the LLM in a fresh `UsageRecorder`, so it sees exactly that agent's model calls. It reads the clock before and after.
+4. Whatever happens, the tracer builds one `TraceEvent` and sends it to the sink. On success the status is `ok` with the output summary. On an exception the status is `failed` with the error, and the exception is re-raised unchanged.
+5. The agents themselves contain no tracing code.
+
+### What one trace event holds
+
+```json
+{
+  "trace_id": "39bd5e2a-...", "case_id": "APP-001", "span_id": "02",
+  "step": "enrichment", "agent": "enrichment_agent", "attempt": 1, "status": "ok",
+  "input": {"source": "intake_agent", "national_id": "***-**-6789", "coverage_type": "home", "...": "..."},
+  "output": {"credit_band": "A", "claims_on_record": 0, "in_flood_zone": false, "risk_notes": ["..."]},
+  "duration_ms": 2310.4,
+  "tokens": {"input": 1089, "output": 96, "total": 1185},
+  "cost_usd": 0.006276,
+  "model": "claude-opus-5-5", "prompt_version": "enrichment_v1",
+  "error": null, "timestamp": "2026-12-01T14:00:00Z"
+}
+```
+
+- The five rubric fields (`agent`, `input`, `output`, `duration_ms`, `tokens`) are required by the schema, so an event without them cannot be created.
+- A failed attempt still has every field: `output` is `null`, and `tokens` are 0 if the model was never reached. If the model replied but the reply failed validation, the tokens it cost are kept.
+- `input` and `output` are **summaries**, not full messages. They never contain the name, date of birth, free text or an unmasked national ID.
+
 ---
 
 ## 2. Layers and the dependency rule
@@ -55,7 +104,10 @@ flowchart TB
     AG[agents/] --> PO[ports.py<br/>Protocols]
     AG --> DO[domain/<br/>models, errors, policy]
     AG --> PR[prompts/]
-    AG --> OB[observability/<br/>masking, pricing, usage]
+    AG --> OB[observability/<br/>masking, pricing, usage,<br/>tracer, summaries, render]
+    PL[pipeline/<br/>orchestrator] --> AG
+    PL --> OB
+    CLI --> PL
     PO --> DO
 ```
 
@@ -98,6 +150,13 @@ Both inherit from `UnderwritingError` (`domain/errors.py`). Until M7, an error s
 | `LLMClient` | Protocol with `complete(request) -> LLMResponse`. |
 | `Clock`, `Sleeper` | Injected time, so tracing (M3) and retry backoff (M7) are deterministic in tests. |
 | `CreditBureau`, `ClaimsHistory`, `PropertyData` | Protocols for the three external data sources the enrichment agent uses. |
+| `TraceSink` | Protocol with `emit(event)`: where trace events go (a JSONL file, or a list in tests). |
+
+### `src/underwriting/pipeline/`
+
+| File | Contents |
+|---|---|
+| `orchestrator.py` | `PipelineDeps` holds the injected ports (LLM and the three data sources). `run_intake(application, deps, tracer)` and `run_enrichment(profile, deps, tracer)` each run one agent inside a tracer span. `run_intake_and_enrichment()` chains them, passing intake's `ApplicantProfile` to enrichment. Errors propagate for now; M7 adds retry and escalation here. |
 
 ### `src/underwriting/agents/`
 
@@ -119,6 +178,8 @@ There is one file per agent: `intake.py`, `enrichment.py`, `risk_scoring.py`, `r
 | File | Contents |
 |---|---|
 | `anthropic_llm.py` | `AnthropicLLM(client, model, effort="low")`. Its `complete()` calls `messages.create` with a JSON-schema output format and maps SDK exceptions to `TransientError` or `PermanentError`. The SDK's own retries are off (`max_retries=0`) so that our retry layer (M7) sees and traces every attempt. |
+| `jsonl_trace_sink.py` | `JsonlTraceSink(directory)`. `emit(event)` appends one JSON line to `<directory>/<case_id>.jsonl`; `path_for(case_id)` gives that path. It is append-only: re-running a case adds a new trace with a new `trace_id`. |
+| `system_clock.py` | `SystemClock`: `now()` returns UTC wall time for timestamps; `monotonic_ms()` is used for durations. |
 | `mock_sources.py` | `InMemoryCreditBureau`, `InMemoryClaimsHistory`, `InMemoryPropertyData`. They hold three known applicants: low risk (`123-45-6789`), borderline (`555-12-3456`) and high risk (`987-65-4321`), and three postcodes. An unknown applicant raises `PermanentError`; the message does not include the ID. |
 
 ### `src/underwriting/observability/`
@@ -127,25 +188,31 @@ There is one file per agent: `intake.py`, `enrichment.py`, `risk_scoring.py`, `r
 |---|---|
 | `masking.py` | `mask_identifier(value)` keeps the last 4 characters: `123-45-6789` becomes `***-**-6789`. |
 | `pricing.py` | `PRICES` per model, and `call_cost_usd(model, input_tokens, output_tokens)`. Dated or suffixed model IDs are priced as their base model. |
-| `usage.py` | `UsageRecorder(inner)` wraps any `LLMClient` and records each response (tokens, model). |
+| `usage.py` | `UsageRecorder(inner)` wraps any `LLMClient` and records each request (even if the call then fails) and each response (tokens, model). |
+| `trace_event.py` | The trace schema. `TraceEvent` (fields in section 1), `TokenUsage` (`input`, `output`, `total`, where total must equal the sum; build it with `TokenUsage.of(in, out)`), and `TraceStatus` (`ok`, `failed`; M7 adds retry statuses). |
+| `tracer.py` | `Tracer(sink, clock, trace_id, case_id)`. `span(step=, agent=, llm=, run=, input_summary=, summarise=, attempt=1)` runs one agent attempt and emits one event (see section 1). `events` holds every event so far, for rendering. |
+| `summaries.py` | `summarise_application`, `summarise_profile`, `summarise_enriched_case`: the small, masked dicts that go into a trace's `input` and `output`. |
+| `trace_render.py` | `render_trace(events)` returns the console table: one row per span with its input and output under it, and a totals line. |
 
 ### `src/underwriting/cli.py`
 
 | Function | Purpose |
 |---|---|
-| `main(argv, llm_factory, out)` | Parses `uw run --step intake <file>`. Returns exit code 0 (OK), 2 (permanent failure) or 3 (transient failure). |
+| `main(argv, llm_factory, out, clock, new_trace_id)` | Parses `uw run --step {intake,enrichment} [--show-trace] [--trace-dir DIR] <file>`. Wires the real adapters (Anthropic, mock sources, JSONL sink, system clock). Returns exit code 0 (OK), 2 (permanent failure) or 3 (transient failure). |
 | `load_application(path)` | Reads an application JSON file into a `RawApplication`. |
 | `run_intake(application, llm, out)` | Runs intake, then prints the profile (ID masked), tokens and cost. |
+| `run_traced_enrichment(application, deps, tracer, out, show_trace)` | Runs intake then enrichment through the orchestrator, prints the enriched-case summary, and prints the trace table if asked, on failure too. |
 | `build_llm()` | Real wiring: loads `.env`, creates the Anthropic client, reads `UNDERWRITING_MODEL` and `UNDERWRITING_EFFORT`. |
 
 ### `tests/`
 
 | Path | Contents |
 |---|---|
-| `fakes.py` | `ScriptedLLM` returns scripted replies or raises scripted errors, and records every request. `ExplodingPropertyData` fails a test if it is called. |
-| `samples.py` | Known messages for APP-001 (profile, records, enriched case, assessment) shared by the agent tests. |
+| `fakes.py` | `ScriptedLLM` returns scripted replies or raises scripted errors, and records every request. `ExplodingPropertyData` fails a test if it is called. `FakeClock` makes every span last exactly `tick_ms` (250 ms by default). `InMemoryTraceSink` collects events in a list. |
+| `samples.py` | Known messages for APP-001 (raw application, profile, records, enriched case, assessment) and scripted model replies, shared by the tests. |
 | `test_style_guard.py` | Enforces one assertion per test, no branching in tests, `ids=` on every parametrize, and the core import rule. |
 | `unit/` | Fast tests, no network, run in CI. Arrange, Act, Assert with one assertion each. |
+| `integration/` | Agents wired through the real orchestrator and tracer, with only the model scripted. Includes the schema test over every emitted trace event. |
 | `eval/` | Slow, paid twins that run the real model. They are deselected by default and skipped without an API key. Run them with `pytest -m slow -rs tests/eval`. |
 
 ---
@@ -157,12 +224,22 @@ pip install -e ".[dev]"
 pytest                                  # unit tests (fast, free)
 pytest -m slow -rs tests/eval           # real model (needs ANTHROPIC_API_KEY in .env)
 uw run --step intake data/applications/app_001_low_risk.json
+uw run --step enrichment --show-trace data/applications/app_001_low_risk.json   # writes traces/APP-001.jsonl
 ruff format --check . && ruff check . && mypy --strict src tests
 ```
 
 ---
 
 ## 6. Changelog
+
+### M3: two agents connected, with tracing
+
+- Added `pipeline/orchestrator.py`: intake's output is handed to enrichment, and each call runs inside a trace span.
+- Added tracing: `observability/trace_event.py` (schema), `tracer.py`, `summaries.py` (masked input and output) and `trace_render.py` (console table), plus `adapters/jsonl_trace_sink.py` and `adapters/system_clock.py`. `TraceSink` port added to `ports.py`.
+- `UsageRecorder` now also records requests, so a failed call still shows its prompt version.
+- `validate_output` error messages list only field names and problems, not the values, because values can be personal data and these messages now reach trace files.
+- CLI: `uw run --step enrichment [--show-trace] [--trace-dir DIR]`.
+- Tests: 304 unit and integration tests at 100% coverage. They include a schema test over every trace event (ok and failed) and a check that no trace contains an unmasked national ID.
 
 ### M2: remaining three agents (enrichment, risk scoring, recommendation)
 

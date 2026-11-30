@@ -6,7 +6,8 @@ from pathlib import Path
 
 import pytest
 
-from tests.fakes import ScriptedLLM
+from tests.fakes import FakeClock, ScriptedLLM
+from tests.samples import ENRICHMENT_REPLY
 from underwriting.cli import (
     EXIT_OK,
     EXIT_PERMANENT_FAILURE,
@@ -98,3 +99,67 @@ def test_main_run_intake_step_uses_injected_llm(tmp_path: Path) -> None:
 def test_main_without_command_exits_with_usage_error() -> None:
     with pytest.raises(SystemExit):
         main([], llm_factory=lambda: ScriptedLLM([]), out=io.StringIO())
+
+
+# ---------- traced enrichment step ----------
+def _run_enrichment_step(
+    tmp_path: Path, script: list[str | Exception], *flags: str
+) -> tuple[int, str]:
+    out = io.StringIO()
+    argv = ["run", "--step", "enrichment", "--trace-dir", str(tmp_path / "traces"), *flags]
+    code = main(
+        [*argv, str(_write_application(tmp_path))],
+        llm_factory=lambda: ScriptedLLM(script),
+        out=out,
+        clock=FakeClock(),
+        new_trace_id=lambda: "trace-1",
+    )
+    return code, out.getvalue()
+
+
+def test_main_enrichment_step_returns_exit_ok(tmp_path: Path) -> None:
+    assert _run_enrichment_step(tmp_path, [EXTRACTION, ENRICHMENT_REPLY])[0] == EXIT_OK
+
+
+def test_main_enrichment_step_writes_jsonl_trace(tmp_path: Path) -> None:
+    _run_enrichment_step(tmp_path, [EXTRACTION, ENRICHMENT_REPLY])
+
+    lines = (tmp_path / "traces" / "APP-001.jsonl").read_text().splitlines()
+
+    assert len(lines) == 2
+
+
+def test_main_enrichment_step_reports_trace_location(tmp_path: Path) -> None:
+    output = _run_enrichment_step(tmp_path, [EXTRACTION, ENRICHMENT_REPLY])[1]
+
+    assert "trace trace-1 written to" in output
+
+
+def test_main_enrichment_step_show_trace_prints_table(tmp_path: Path) -> None:
+    output = _run_enrichment_step(tmp_path, [EXTRACTION, ENRICHMENT_REPLY], "--show-trace")[1]
+
+    assert "total  2 spans" in output
+
+
+def test_main_enrichment_step_without_flag_prints_no_table(tmp_path: Path) -> None:
+    output = _run_enrichment_step(tmp_path, [EXTRACTION, ENRICHMENT_REPLY])[1]
+
+    assert "total  2 spans" not in output
+
+
+def test_main_enrichment_step_transient_failure_returns_exit_code(tmp_path: Path) -> None:
+    script: list[str | Exception] = [EXTRACTION, TransientError("APITimeoutError")]
+
+    assert _run_enrichment_step(tmp_path, script)[0] == EXIT_TRANSIENT_FAILURE
+
+
+def test_main_enrichment_step_permanent_failure_returns_exit_code(tmp_path: Path) -> None:
+    assert _run_enrichment_step(tmp_path, [MISSING])[0] == EXIT_PERMANENT_FAILURE
+
+
+def test_main_enrichment_step_failure_still_shows_failed_span(tmp_path: Path) -> None:
+    script: list[str | Exception] = [EXTRACTION, TransientError("APITimeoutError")]
+
+    output = _run_enrichment_step(tmp_path, script, "--show-trace")[1]
+
+    assert "err: TransientError: APITimeoutError" in output

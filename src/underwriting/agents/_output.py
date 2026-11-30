@@ -26,4 +26,10 @@ def validate_output[M: BaseModel](model: type[M], data: dict[str, Any], agent: s
     try:
         return model.model_validate(data)
     except ValidationError as error:
-        raise TransientError(f"{agent}: model output failed validation: {error}") from error
+        # Field locations and messages only: the offending values may be personal
+        # data (a national ID, a date of birth) and this message reaches traces.
+        problems = "; ".join(
+            f"{'.'.join(str(part) for part in issue['loc'])}: {issue['msg']}"
+            for issue in error.errors(include_input=False)
+        )
+        raise TransientError(f"{agent}: model output failed validation: {problems}") from error

@@ -1,8 +1,10 @@
 """Deterministic fakes shared by unit and integration tests. No network, no clock."""
 
 from collections.abc import Sequence
+from datetime import UTC, datetime
 
 from underwriting.domain.models import PropertyReport
+from underwriting.observability.trace_event import TraceEvent
 from underwriting.ports import LLMRequest, LLMResponse
 
 FAKE_MODEL = "claude-opus-5-5"
@@ -44,3 +46,34 @@ class ExplodingPropertyData:
 
     def property_report(self, postcode: str) -> PropertyReport | None:
         raise AssertionError(f"property data must not be called (postcode {postcode!r})")
+
+
+class FakeClock:
+    """A fixed wall time, and a monotonic clock that advances ``tick_ms`` per reading.
+
+    The tracer reads the monotonic clock once at the start and once at the end of
+    a span, so every span lasts exactly ``tick_ms``.
+    """
+
+    def __init__(
+        self, wall: datetime = datetime(2026, 12, 1, 14, 0, tzinfo=UTC), tick_ms: float = 250.0
+    ) -> None:
+        self._wall = wall
+        self._tick_ms = tick_ms
+        self._readings = 0
+
+    def now(self) -> datetime:
+        return self._wall
+
+    def monotonic_ms(self) -> float:
+        reading = self._readings * self._tick_ms
+        self._readings += 1
+        return reading
+
+
+class InMemoryTraceSink:
+    def __init__(self) -> None:
+        self.events: list[TraceEvent] = []
+
+    def emit(self, event: TraceEvent) -> None:
+        self.events.append(event)

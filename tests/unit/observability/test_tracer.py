@@ -1,0 +1,164 @@
+"""The tracer emits one complete event per agent attempt, on success and on failure."""
+
+import contextlib
+from typing import Any
+
+import pytest
+
+from tests.fakes import FakeClock, InMemoryTraceSink, ScriptedLLM
+from underwriting.domain.errors import TransientError
+from underwriting.observability.trace_event import TraceEvent, TraceStatus
+from underwriting.observability.tracer import Tracer
+from underwriting.ports import LLMClient, LLMRequest
+
+REQUEST = LLMRequest(system="s", user="u", output_schema={}, prompt_version="demo_v1")
+
+
+def _call_once(llm: LLMClient) -> str:
+    return llm.complete(REQUEST).content
+
+
+def _call_then_fail(llm: LLMClient) -> str:
+    llm.complete(REQUEST)
+    raise TransientError("model output failed validation")
+
+
+def _summary(content: str) -> dict[str, Any]:
+    return {"content": content}
+
+
+def _tracer(sink: InMemoryTraceSink | None = None) -> Tracer:
+    return Tracer(sink or InMemoryTraceSink(), FakeClock(tick_ms=250.0), "trace-1", "APP-001")
+
+
+def _span(tracer: Tracer, llm: LLMClient, run: Any = _call_once, step: str = "intake") -> str:
+    result: str = tracer.span(
+        step=step,
+        agent=f"{step}_agent",
+        llm=llm,
+        run=run,
+        input_summary={"source": "applicant"},
+        summarise=_summary,
+    )
+    return result
+
+
+def _ok_event() -> TraceEvent:
+    tracer = _tracer()
+    _span(tracer, ScriptedLLM(["{}"], input_tokens=712, output_tokens=214))
+    return tracer.events[0]
+
+
+def _failed_event(llm: LLMClient, run: Any) -> TraceEvent:
+    tracer = _tracer()
+    with contextlib.suppress(TransientError):
+        _span(tracer, llm, run)
+    return tracer.events[0]
+
+
+# ---------- successful span ----------
+def test_span_returns_the_agent_result() -> None:
+    assert _span(_tracer(), ScriptedLLM(["reply"])) == "reply"
+
+
+def test_span_success_records_ok_status() -> None:
+    assert _ok_event().status is TraceStatus.OK
+
+
+def test_span_records_agent_name() -> None:
+    assert _ok_event().agent == "intake_agent"
+
+
+def test_span_records_input_summary() -> None:
+    assert _ok_event().input == {"source": "applicant"}
+
+
+def test_span_records_summarised_output() -> None:
+    assert _ok_event().output == {"content": "{}"}
+
+
+def test_span_duration_comes_from_injected_clock() -> None:
+    assert _ok_event().duration_ms == 250.0
+
+
+def test_span_records_token_counts() -> None:
+    assert (_ok_event().tokens.input, _ok_event().tokens.output) == (712, 214)
+
+
+def test_span_records_cost_of_the_call() -> None:
+    assert _ok_event().cost_usd == 0.007128
+
+
+def test_span_records_model_and_prompt_version() -> None:
+    assert (_ok_event().model, _ok_event().prompt_version) == ("claude-opus-5-5", "demo_v1")
+
+
+def test_span_records_trace_and_case_ids() -> None:
+    assert (_ok_event().trace_id, _ok_event().case_id) == ("trace-1", "APP-001")
+
+
+def test_span_emits_event_to_sink() -> None:
+    sink = InMemoryTraceSink()
+    tracer = _tracer(sink)
+
+    _span(tracer, ScriptedLLM(["{}"]))
+
+    assert sink.events == list(tracer.events)
+
+
+def test_span_ids_number_spans_in_order() -> None:
+    tracer = _tracer()
+    _span(tracer, ScriptedLLM(["{}"]), step="intake")
+    _span(tracer, ScriptedLLM(["{}"]), step="enrichment")
+
+    span_ids = [event.span_id for event in tracer.events]
+
+    assert span_ids == ["01", "02"]
+
+
+# ---------- failed span ----------
+def test_span_failure_reraises_the_error() -> None:
+    with pytest.raises(TransientError):
+        _span(_tracer(), ScriptedLLM([TransientError("APITimeoutError")]))
+
+
+def test_span_failure_records_failed_status() -> None:
+    event = _failed_event(ScriptedLLM([TransientError("APITimeoutError")]), _call_once)
+
+    assert event.status is TraceStatus.FAILED
+
+
+def test_span_failure_records_error_class_and_message() -> None:
+    event = _failed_event(ScriptedLLM([TransientError("APITimeoutError")]), _call_once)
+
+    assert event.error == "TransientError: APITimeoutError"
+
+
+def test_span_failure_has_no_output() -> None:
+    event = _failed_event(ScriptedLLM([TransientError("APITimeoutError")]), _call_once)
+
+    assert event.output is None
+
+
+def test_span_failure_before_any_response_records_zero_tokens() -> None:
+    event = _failed_event(ScriptedLLM([TransientError("APITimeoutError")]), _call_once)
+
+    assert event.tokens.total == 0
+
+
+def test_span_failure_before_any_response_has_no_model() -> None:
+    event = _failed_event(ScriptedLLM([TransientError("APITimeoutError")]), _call_once)
+
+    assert event.model is None
+
+
+def test_span_failure_before_any_response_still_records_prompt_version() -> None:
+    event = _failed_event(ScriptedLLM([TransientError("APITimeoutError")]), _call_once)
+
+    assert event.prompt_version == "demo_v1"
+
+
+def test_span_failure_after_a_response_keeps_paid_tokens() -> None:
+    event = _failed_event(ScriptedLLM(["{}"], input_tokens=500, output_tokens=50), _call_then_fail)
+
+    assert event.tokens.total == 550

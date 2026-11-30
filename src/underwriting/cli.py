@@ -2,27 +2,41 @@
 
 Usage:
     uw run --step intake data/applications/app_001_low_risk.json
+    uw run --step enrichment --show-trace data/applications/app_001_low_risk.json
 """
 
 import argparse
 import json
 import os
 import sys
+import uuid
 from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import TextIO, cast
 
+from underwriting.adapters.jsonl_trace_sink import JsonlTraceSink
+from underwriting.adapters.mock_sources import (
+    InMemoryClaimsHistory,
+    InMemoryCreditBureau,
+    InMemoryPropertyData,
+)
+from underwriting.adapters.system_clock import SystemClock
 from underwriting.agents.intake import intake_agent
 from underwriting.domain.errors import PermanentError, TransientError
 from underwriting.domain.models import RawApplication
 from underwriting.observability.masking import mask_identifier
 from underwriting.observability.pricing import call_cost_usd
+from underwriting.observability.summaries import summarise_enriched_case
+from underwriting.observability.trace_render import render_trace
+from underwriting.observability.tracer import Tracer
 from underwriting.observability.usage import UsageRecorder
-from underwriting.ports import LLMClient
+from underwriting.pipeline.orchestrator import PipelineDeps, run_intake_and_enrichment
+from underwriting.ports import Clock, LLMClient
 
 DEFAULT_MODEL = "claude-opus-5-5"
 DEFAULT_EFFORT = "low"
 REQUEST_TIMEOUT_SECONDS = 60.0
+DEFAULT_TRACE_DIR = Path("traces")
 
 EXIT_OK = 0
 EXIT_PERMANENT_FAILURE = 2
@@ -59,6 +73,34 @@ def run_intake(application: RawApplication, llm: LLMClient, out: TextIO) -> int:
     return EXIT_OK
 
 
+def run_traced_enrichment(
+    application: RawApplication,
+    deps: PipelineDeps,
+    tracer: Tracer,
+    out: TextIO,
+    show_trace: bool,
+) -> int:
+    """Run intake then enrichment with tracing; print the result and, optionally, the trace.
+
+    The trace is printed on failure too, because the failed span is what explains it.
+    """
+    try:
+        case = run_intake_and_enrichment(application, deps, tracer)
+    except PermanentError as error:
+        print(f"pipeline failed permanently: {error}", file=out)
+        code = EXIT_PERMANENT_FAILURE
+    except TransientError as error:
+        print(f"pipeline failed (transient): {error}", file=out)
+        code = EXIT_TRANSIENT_FAILURE
+    else:
+        print(f"enriched case  {application.application_id}", file=out)
+        print(json.dumps(summarise_enriched_case(case), indent=2), file=out)
+        code = EXIT_OK
+    if show_trace:
+        print(render_trace(tracer.events), file=out)
+    return code
+
+
 def build_llm() -> LLMClient:  # pragma: no cover - real network wiring, exercised by eval tests
     import anthropic
     from dotenv import load_dotenv
@@ -77,7 +119,16 @@ def _parser() -> argparse.ArgumentParser:
     commands = parser.add_subparsers(dest="command", required=True)
     run = commands.add_parser("run", help="run the pipeline on one application file")
     run.add_argument("application", type=Path, help="path to an application JSON file")
-    run.add_argument("--step", choices=["intake"], required=True, help="run a single agent")
+    run.add_argument(
+        "--step",
+        choices=["intake", "enrichment"],
+        required=True,
+        help="intake: the intake agent alone; enrichment: intake then enrichment, traced",
+    )
+    run.add_argument("--show-trace", action="store_true", help="print the trace table")
+    run.add_argument(
+        "--trace-dir", type=Path, default=DEFAULT_TRACE_DIR, help="where JSONL traces go"
+    )
     return parser
 
 
@@ -85,7 +136,24 @@ def main(
     argv: Sequence[str] | None = None,
     llm_factory: Callable[[], LLMClient] = build_llm,
     out: TextIO = sys.stdout,
+    clock: Clock | None = None,
+    new_trace_id: Callable[[], str] = lambda: str(uuid.uuid4()),
 ) -> int:
     args = _parser().parse_args(argv)
     application = load_application(args.application)
-    return run_intake(application, llm_factory(), out)
+    if args.step == "intake":
+        return run_intake(application, llm_factory(), out)
+
+    sink = JsonlTraceSink(args.trace_dir)
+    tracer = Tracer(sink, clock or SystemClock(), new_trace_id(), application.application_id)
+    deps = PipelineDeps(
+        llm=llm_factory(),
+        credit_bureau=InMemoryCreditBureau(),
+        claims_history=InMemoryClaimsHistory(),
+        property_data=InMemoryPropertyData(),
+    )
+    code = run_traced_enrichment(application, deps, tracer, out, args.show_trace)
+    print(
+        f"trace {tracer.trace_id} written to {sink.path_for(application.application_id)}", file=out
+    )
+    return code

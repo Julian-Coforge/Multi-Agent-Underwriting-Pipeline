@@ -1,4 +1,7 @@
+import contextlib
+
 from tests.fakes import ScriptedLLM
+from underwriting.domain.errors import TransientError
 from underwriting.observability.usage import UsageRecorder
 from underwriting.ports import LLMRequest
 
@@ -23,3 +26,12 @@ def test_usage_recorder_records_each_response() -> None:
 
 def test_usage_recorder_starts_empty() -> None:
     assert UsageRecorder(ScriptedLLM([])).responses == ()
+
+
+def test_usage_recorder_records_request_even_when_call_fails() -> None:
+    recorder = UsageRecorder(ScriptedLLM([TransientError("APITimeoutError")]))
+
+    with contextlib.suppress(TransientError):
+        recorder.complete(REQUEST)
+
+    assert recorder.requests == (REQUEST,)
