@@ -2,7 +2,7 @@
 
 This is a living document. It explains how the underwriting pipeline works, what each file and function does, and what changed in each milestone. Every milestone PR updates it. For the reasons behind decisions, see [PLAN.md](PLAN.md) and the ADRs in [adr/](adr/).
 
-**Current state (end of M5):** the full four-agent pipeline runs end to end with `uw run <file>`. Every agent call is traced to a JSONL file and an optional console table. Three sample applications, one per outcome, have committed traces in `traces/`. Errors still stop the run; M7 adds retry and escalation.
+**Current state (end of M6):** the full four-agent pipeline runs end to end with `uw run <file>`. Every agent call is traced to a JSONL file and an optional console table. Three sample applications, one per outcome, have committed traces in `traces/`, and `uw report` turns those traces into a cost and latency analysis ([cost-latency.md](cost-latency.md)). Errors still stop the run; M7 adds retry and escalation.
 
 ---
 
@@ -194,6 +194,12 @@ There is one file per agent: `intake.py`, `enrichment.py`, `risk_scoring.py`, `r
 | `summaries.py` | `summarise_application`, `summarise_profile`, `summarise_enriched_case`, `summarise_assessment`, `summarise_recommendation`: the small, masked dicts that go into a trace's `input` and `output`. `summarise_case_result` is what the CLI prints at the end. |
 | `trace_render.py` | `render_trace(events)` returns the console table: one row per span with its input and output under it, and a totals line. |
 
+### `src/underwriting/reporting/`
+
+| File | Contents |
+|---|---|
+| `cost_report.py` | `load_events(directory)` reads every `*.jsonl` trace. `agent_stats(events)` gives per-agent means (tokens, cost, latency) and each agent's share of total time. `case_stats(events)` gives one row per trace (latency, tokens, cost, decision, and the same tokens repriced on Haiku 5.5). `build_report(events)` adds the mean cost, mean and p95 latency (`percentile`, nearest rank) and the slowest agent. `verdict(report)` applies the plan's pre-written rule (real-time only if p95 is 5 s or less; batch if 10,000 cases a month fit the $0.05-per-case budget) and projects monthly cost, standard and through the Batches API. `render_report(report, verdict)` prints it. The budget constants at the top are copied from `docs/PLAN.md`. |
+
 ### `src/underwriting/cli.py`
 
 | Function | Purpose |
@@ -201,6 +207,7 @@ There is one file per agent: `intake.py`, `enrichment.py`, `risk_scoring.py`, `r
 | `main(argv, llm_factory, out, clock, new_trace_id)` | Parses `uw run [--step {intake,enrichment,all}] [--show-trace] [--trace-dir DIR] <file>`. The default step is `all`. Wires the real adapters (Anthropic, mock sources, JSONL sink, system clock). Returns exit code 0 (OK), 2 (permanent failure) or 3 (transient failure). |
 | `load_application(path)` | Reads an application JSON file into a `RawApplication`. |
 | `run_intake(application, llm, out)` | Runs intake, then prints the profile (ID masked), tokens and cost. |
+| `run_report(traces_dir, out)` | `uw report [DIR]`: prints the cost and latency report for every trace in the folder (default `traces/`). |
 | `run_traced_case(application, deps, tracer, out, show_trace)` | Runs the full pipeline and prints the case result (decision and rationale). |
 | `run_traced_enrichment(...)` | The same for intake then enrichment only. |
 | `_run_and_report(work, label, tracer, out, show_trace)` | Shared by both: runs the work, prints its summary or its error with the right exit code, then the trace table if asked (on failure too). |
@@ -238,12 +245,20 @@ pytest -m slow -rs tests/eval           # real model (needs ANTHROPIC_API_KEY in
 uw run --step intake data/applications/app_001_low_risk.json
 uw run --step enrichment --show-trace data/applications/app_001_low_risk.json   # first two agents
 uw run --show-trace data/applications/app_001_low_risk.json                     # full pipeline
+uw report traces                                                                 # cost and latency
 ruff format --check . && ruff check . && mypy --strict src tests
 ```
 
 ---
 
 ## 7. Changelog
+
+### M6: cost and latency analysis
+
+- Added `reporting/cost_report.py` and `uw report [DIR]`: per-agent and per-case cost and latency, p95, the slowest agent, monthly projections (standard, Batches API, Haiku 5.5), and the verdict from the plan's decision rule.
+- Added `docs/cost-latency.md`, the written analysis. Measured: $0.031 and 10.8 s per case on average, p95 11.6 s. Verdict: suitable for batch, not real-time.
+- CLI and trace output now print non-ASCII characters as they are (for example an en dash), instead of `\u2013`.
+- Tests: 396 at 100% coverage, including the decision rule at its boundaries (5.0 s and $0.05).
 
 ### M5: three traced applications
 

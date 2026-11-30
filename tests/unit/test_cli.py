@@ -210,3 +210,35 @@ def test_main_full_pipeline_failure_returns_transient_exit_code(tmp_path: Path) 
     script: list[str | Exception] = [EXTRACTION, ENRICHMENT_REPLY, TransientError("timeout")]
 
     assert _run_full(tmp_path, script)[0] == EXIT_TRANSIENT_FAILURE
+
+
+# ---------- report ----------
+def _write_trace(tmp_path: Path) -> Path:
+    _run_full(tmp_path, FULL_SCRIPT)
+    return tmp_path / "traces"
+
+
+def test_main_report_returns_exit_ok(tmp_path: Path) -> None:
+    traces = _write_trace(tmp_path)
+
+    assert main(["report", str(traces)], out=io.StringIO()) == EXIT_OK
+
+
+def test_main_report_prints_verdict(tmp_path: Path) -> None:
+    traces = _write_trace(tmp_path)
+    out = io.StringIO()
+
+    main(["report", str(traces)], out=out)
+
+    assert "verdict:" in out.getvalue()
+
+
+def test_main_report_on_empty_folder_returns_failure(tmp_path: Path) -> None:
+    assert main(["report", str(tmp_path)], out=io.StringIO()) == EXIT_PERMANENT_FAILURE
+
+
+def test_main_prints_non_ascii_rationale_unescaped(tmp_path: Path) -> None:
+    reply = '{"decision": "approve", "rationale": "Score in the 0.0\\u20130.4 band."}'
+    script: list[str | Exception] = [EXTRACTION, ENRICHMENT_REPLY, RISK_REPLY, reply]
+
+    assert "0.0\N{EN DASH}0.4" in _run_full(tmp_path, script)[1]
