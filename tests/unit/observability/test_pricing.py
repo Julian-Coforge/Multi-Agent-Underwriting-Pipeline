@@ -1,0 +1,32 @@
+import pytest
+
+from underwriting.observability.pricing import ModelPrice, call_cost_usd
+
+
+def test_call_cost_usd_opus_matches_published_rates() -> None:
+    # 712 x $4/1M + 214 x $20/1M = 0.002848 + 0.00428
+    assert call_cost_usd("claude-opus-5-5", 712, 214) == pytest.approx(0.007128)
+
+
+def test_call_cost_usd_haiku_matches_published_rates() -> None:
+    # 800 x $0.10/1M + 300 x $0.50/1M = 0.00008 + 0.00015
+    assert call_cost_usd("claude-haiku-5-5", 800, 300) == pytest.approx(0.00023)
+
+
+def test_call_cost_usd_zero_tokens_costs_nothing() -> None:
+    assert call_cost_usd("claude-opus-5-5", 0, 0) == 0.0
+
+
+def test_call_cost_usd_uses_injected_price_table() -> None:
+    prices = {"test-model": ModelPrice(input_usd_per_million=1.0, output_usd_per_million=2.0)}
+
+    assert call_cost_usd("test-model", 1_000_000, 1_000_000, prices) == pytest.approx(3.0)
+
+
+def test_call_cost_usd_suffixed_model_id_uses_base_price() -> None:
+    assert call_cost_usd("claude-opus-5-5-20261101", 712, 214) == pytest.approx(0.007128)
+
+
+def test_call_cost_usd_unpriced_model_raises() -> None:
+    with pytest.raises(ValueError, match="no price configured"):
+        call_cost_usd("unknown-model", 1, 1)
