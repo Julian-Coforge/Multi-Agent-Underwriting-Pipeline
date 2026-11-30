@@ -2,6 +2,7 @@
 
 from collections.abc import Sequence
 
+from underwriting.domain.models import PropertyReport
 from underwriting.ports import LLMRequest, LLMResponse
 
 FAKE_MODEL = "claude-opus-5-5"
@@ -36,3 +37,10 @@ class ScriptedLLM:
             output_tokens=self._output_tokens,
             model=FAKE_MODEL,
         )
+
+
+class ExplodingPropertyData:
+    """Fails the test if called. Proves a lookup is skipped (``# raises if`` tests)."""
+
+    def property_report(self, postcode: str) -> PropertyReport | None:
+        raise AssertionError(f"property data must not be called (postcode {postcode!r})")
