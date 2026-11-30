@@ -1,0 +1,9 @@
+{
+  "application_id": "APP-002",
+  "submitted_text": "Hello, my name is Dale Fontenot, date of birth 3 September 1971. I want home insurance for my house at 418 Dauphine Street, New Orleans LA 70112, for $380,000. It's a timber-frame house built in 1955. I have no previous insurance claims.",
+  "form_fields": {
+    "national_id": "987-65-4321",
+    "coverage_requested": "Home",
+    "email": "dale.fontenot@example.com"
+  }
+}

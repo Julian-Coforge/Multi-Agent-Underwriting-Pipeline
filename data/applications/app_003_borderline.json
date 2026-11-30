@@ -1,0 +1,9 @@
+{
+  "application_id": "APP-003",
+  "submitted_text": "I'm Marcus Okafor, born 2 March 1979, applying for home cover of $310,000 on my house at 2210 N Clark Street, Chicago IL 60614. It's a masonry house built in 1978. In 2022 I claimed $18,500 after a kitchen fire; the kitchen has since been fully rewired and refitted.",
+  "form_fields": {
+    "national_id": "555-12-3456",
+    "coverage_requested": "Home",
+    "email": "marcus.okafor@example.com"
+  }
+}
