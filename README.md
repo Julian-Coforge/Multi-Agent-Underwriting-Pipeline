@@ -16,6 +16,16 @@ cp .env.example .env              # then add your ANTHROPIC_API_KEY
 git config core.hooksPath .githooks   # blocks accidental commits to main
 ```
 
+## Run
+
+Needs `ANTHROPIC_API_KEY` in `.env`. Each run makes real, billed model calls (about $0.01 per agent call on Claude Opus 5.5).
+
+```bash
+uw run --step intake data/applications/app_001_low_risk.json
+```
+
+The output shows the extracted profile with the national ID masked, the token counts and the cost.
+
 ## Checks
 
 These are the same checks CI runs. None of them call a paid API.
@@ -34,6 +44,13 @@ pip-audit --skip-editable
 | --- | --- |
 | `src/underwriting/domain/` | Typed handoff messages between agents. No I/O. |
 | `src/underwriting/ports.py` | Protocols for every external dependency (LLM, clock, sleeper, data sources). |
+| `src/underwriting/agents/` | The agents: typed message in, typed message out, LLM injected. |
+| `src/underwriting/prompts/` | Versioned prompts and output schemas. |
+| `src/underwriting/adapters/` | Edge code. `anthropic_llm.py` is the only module that imports the Anthropic SDK. |
+| `src/underwriting/observability/` | Pricing, usage recording and identifier masking. |
+| `src/underwriting/cli.py` | `uw` entry point, the only place real dependencies are wired. |
+| `data/applications/` | Mock applications. |
+| `tests/eval/` | Slow, paid tests against the real model, deselected by default (`pytest -m slow -rs tests/eval`). |
 | `tests/unit/` | Fast AAA unit tests with fakes. |
 | `tests/test_style_guard.py` | Fails the build if a test breaks the AAA rules or the core imports an edge. |
 | `docs/adr/` | Architecture decision records. |

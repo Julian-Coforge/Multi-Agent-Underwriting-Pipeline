@@ -1,0 +1,9 @@
+{
+  "application_id": "APP-001",
+  "submitted_text": "Hi, I'm Priya Raman and I'd like home insurance for the house I bought in 2019 at 14 Elm Street, Cambridge MA 02139. I'm looking for cover of $420,000. Date of birth 12 April 1986. I've never made an insurance claim. The house is a brick build from 2004 and has monitored smoke alarms.",
+  "form_fields": {
+    "national_id": "123-45-6789",
+    "coverage_requested": "Home",
+    "email": "priya.raman@example.com"
+  }
+}
