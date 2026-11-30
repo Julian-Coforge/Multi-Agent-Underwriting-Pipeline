@@ -7,7 +7,14 @@ national ID masked to its last four characters.
 
 from typing import Any
 
-from underwriting.domain.models import ApplicantProfile, EnrichedCase, RawApplication
+from underwriting.domain.models import (
+    ApplicantProfile,
+    CaseResult,
+    EnrichedCase,
+    RawApplication,
+    Recommendation,
+    RiskAssessment,
+)
 from underwriting.observability.masking import mask_identifier
 
 
@@ -39,3 +46,28 @@ def summarise_enriched_case(case: EnrichedCase) -> dict[str, Any]:
         "risk_notes": list(case.risk_notes),
         "conflicts_with_declared": list(case.conflicts_with_declared),
     }
+
+
+def summarise_assessment(assessment: RiskAssessment) -> dict[str, Any]:
+    return {
+        "risk_score": assessment.risk_score,
+        "risk_factors": list(assessment.risk_factors),
+        "rationale": assessment.rationale,
+    }
+
+
+def summarise_recommendation(recommendation: Recommendation) -> dict[str, Any]:
+    return {"decision": recommendation.decision.value, "rationale": recommendation.rationale}
+
+
+def summarise_case_result(result: CaseResult) -> dict[str, Any]:
+    """The final outcome: decision plus either the recommendation or the escalation."""
+    outcome: dict[str, Any] = {
+        "application_id": result.application_id,
+        "decision": result.decision.value,
+    }
+    if result.recommendation is not None:
+        outcome["rationale"] = result.recommendation.rationale
+    if result.escalation is not None:
+        outcome["escalation"] = result.escalation.model_dump()
+    return outcome

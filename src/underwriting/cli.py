@@ -3,6 +3,7 @@
 Usage:
     uw run --step intake data/applications/app_001_low_risk.json
     uw run --step enrichment --show-trace data/applications/app_001_low_risk.json
+    uw run --show-trace data/applications/app_001_low_risk.json      (all four agents)
 """
 
 import argparse
@@ -12,7 +13,7 @@ import sys
 import uuid
 from collections.abc import Callable, Sequence
 from pathlib import Path
-from typing import TextIO, cast
+from typing import Any, TextIO, cast
 
 from underwriting.adapters.jsonl_trace_sink import JsonlTraceSink
 from underwriting.adapters.mock_sources import (
@@ -26,11 +27,11 @@ from underwriting.domain.errors import PermanentError, TransientError
 from underwriting.domain.models import RawApplication
 from underwriting.observability.masking import mask_identifier
 from underwriting.observability.pricing import call_cost_usd
-from underwriting.observability.summaries import summarise_enriched_case
+from underwriting.observability.summaries import summarise_case_result, summarise_enriched_case
 from underwriting.observability.trace_render import render_trace
 from underwriting.observability.tracer import Tracer
 from underwriting.observability.usage import UsageRecorder
-from underwriting.pipeline.orchestrator import PipelineDeps, run_intake_and_enrichment
+from underwriting.pipeline.orchestrator import PipelineDeps, run_case, run_intake_and_enrichment
 from underwriting.ports import Clock, LLMClient
 
 DEFAULT_MODEL = "claude-opus-5-5"
@@ -73,19 +74,19 @@ def run_intake(application: RawApplication, llm: LLMClient, out: TextIO) -> int:
     return EXIT_OK
 
 
-def run_traced_enrichment(
-    application: RawApplication,
-    deps: PipelineDeps,
+def _run_and_report(
+    work: Callable[[], dict[str, Any]],
+    label: str,
     tracer: Tracer,
     out: TextIO,
     show_trace: bool,
 ) -> int:
-    """Run intake then enrichment with tracing; print the result and, optionally, the trace.
+    """Run traced work, print its summary or its error, and optionally the trace.
 
     The trace is printed on failure too, because the failed span is what explains it.
     """
     try:
-        case = run_intake_and_enrichment(application, deps, tracer)
+        summary = work()
     except PermanentError as error:
         print(f"pipeline failed permanently: {error}", file=out)
         code = EXIT_PERMANENT_FAILURE
@@ -93,12 +94,46 @@ def run_traced_enrichment(
         print(f"pipeline failed (transient): {error}", file=out)
         code = EXIT_TRANSIENT_FAILURE
     else:
-        print(f"enriched case  {application.application_id}", file=out)
-        print(json.dumps(summarise_enriched_case(case), indent=2), file=out)
+        print(label, file=out)
+        print(json.dumps(summary, indent=2), file=out)
         code = EXIT_OK
     if show_trace:
         print(render_trace(tracer.events), file=out)
     return code
+
+
+def run_traced_enrichment(
+    application: RawApplication,
+    deps: PipelineDeps,
+    tracer: Tracer,
+    out: TextIO,
+    show_trace: bool,
+) -> int:
+    """Run intake then enrichment with tracing (M3's partial pipeline)."""
+    return _run_and_report(
+        lambda: summarise_enriched_case(run_intake_and_enrichment(application, deps, tracer)),
+        f"enriched case  {application.application_id}",
+        tracer,
+        out,
+        show_trace,
+    )
+
+
+def run_traced_case(
+    application: RawApplication,
+    deps: PipelineDeps,
+    tracer: Tracer,
+    out: TextIO,
+    show_trace: bool,
+) -> int:
+    """Run all four agents with tracing and print the case result."""
+    return _run_and_report(
+        lambda: summarise_case_result(run_case(application, deps, tracer)),
+        f"case result  {application.application_id}",
+        tracer,
+        out,
+        show_trace,
+    )
 
 
 def build_llm() -> LLMClient:  # pragma: no cover - real network wiring, exercised by eval tests
@@ -121,9 +156,12 @@ def _parser() -> argparse.ArgumentParser:
     run.add_argument("application", type=Path, help="path to an application JSON file")
     run.add_argument(
         "--step",
-        choices=["intake", "enrichment"],
-        required=True,
-        help="intake: the intake agent alone; enrichment: intake then enrichment, traced",
+        choices=["intake", "enrichment", "all"],
+        default="all",
+        help=(
+            "intake: the intake agent alone; enrichment: intake then enrichment, traced; "
+            "all (default): the full four-agent pipeline, traced"
+        ),
     )
     run.add_argument("--show-trace", action="store_true", help="print the trace table")
     run.add_argument(
@@ -152,7 +190,8 @@ def main(
         claims_history=InMemoryClaimsHistory(),
         property_data=InMemoryPropertyData(),
     )
-    code = run_traced_enrichment(application, deps, tracer, out, args.show_trace)
+    run = run_traced_enrichment if args.step == "enrichment" else run_traced_case
+    code = run(application, deps, tracer, out, args.show_trace)
     print(
         f"trace {tracer.trace_id} written to {sink.path_for(application.application_id)}", file=out
     )

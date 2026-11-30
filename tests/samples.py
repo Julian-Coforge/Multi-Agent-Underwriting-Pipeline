@@ -72,3 +72,42 @@ INTAKE_REPLY = json.dumps(
 ENRICHMENT_REPLY = json.dumps(
     {"risk_notes": ["Credit band A, no defaults."], "conflicts_with_declared": []}
 )
+
+RISK_REPLY = json.dumps(
+    {
+        "risk_score": 0.15,
+        "risk_factors": [],
+        "rationale": "Clean history, credit band A, brick house outside any flood zone.",
+    }
+)
+
+RECOMMENDATION_REPLY = json.dumps(
+    {"decision": "approve", "rationale": "Low score with no conflicting records."}
+)
+
+FULL_PIPELINE_SCRIPT: list[str | Exception] = [
+    INTAKE_REPLY,
+    ENRICHMENT_REPLY,
+    RISK_REPLY,
+    RECOMMENDATION_REPLY,
+]
+
+# A second, different applicant (the borderline mock record) for context-bleed tests.
+SECOND_NATIONAL_ID = "555-12-3456"
+SECOND_APPLICATION = RawApplication(
+    application_id="APP-002",
+    submitted_text="Marcus Okafor, born 2 March 1979. Home cover of $310,000 for 60614.",
+    form_fields={"national_id": SECOND_NATIONAL_ID},
+)
+SECOND_INTAKE_REPLY = json.dumps(
+    {
+        "full_name": "Marcus Okafor",
+        "date_of_birth": "1979-03-02",
+        "national_id": SECOND_NATIONAL_ID,
+        "coverage_type": "home",
+        "sum_insured_usd": 310000,
+        "property_postcode": "60614",
+        "declared_prior_claims": [],
+        "missing_fields": [],
+    }
+)

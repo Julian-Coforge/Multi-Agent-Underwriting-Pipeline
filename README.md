@@ -23,11 +23,12 @@ Needs `ANTHROPIC_API_KEY` in `.env`. Each run makes real, billed model calls (ab
 ```bash
 uw run --step intake data/applications/app_001_low_risk.json
 uw run --step enrichment --show-trace data/applications/app_001_low_risk.json
+uw run --show-trace data/applications/app_001_low_risk.json
 ```
 
 `--step intake` runs the intake agent alone and prints the extracted profile (national ID masked), the token counts and the cost.
 
-`--step enrichment` runs intake, then enrichment on intake's output, with every agent call traced. Each run appends its trace events to `traces/<application_id>.jsonl` (change with `--trace-dir`). `--show-trace` also prints the trace as a table: agent, status, duration, tokens, cost, and the masked input and output of each step.
+Without `--step` (or with `--step all`), the full pipeline runs: intake, enrichment, risk scoring and recommendation, ending with a decision of approve, deny or refer_to_human. `--step enrichment` runs only the first two. Every agent call is traced. Each run appends its trace events to `traces/<application_id>.jsonl` (change with `--trace-dir`). `--show-trace` also prints the trace as a table: agent, status, duration, tokens, cost, and the masked input and output of each step.
 
 ## Checks
 

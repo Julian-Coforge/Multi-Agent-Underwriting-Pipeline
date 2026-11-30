@@ -2,7 +2,7 @@
 
 This is a living document. It explains how the underwriting pipeline works, what each file and function does, and what changed in each milestone. Every milestone PR updates it. For the reasons behind decisions, see [PLAN.md](PLAN.md) and the ADRs in [adr/](adr/).
 
-**Current state (end of M3):** all four agents exist. Intake and enrichment are connected by the orchestrator, and every agent call is traced to a JSONL file and an optional console table. Risk scoring and recommendation join the pipeline in M4.
+**Current state (end of M4):** the full four-agent pipeline runs end to end with `uw run <file>`. Every agent call is traced to a JSONL file and an optional console table. Errors still stop the run; M7 adds retry and escalation.
 
 ---
 
@@ -43,7 +43,7 @@ Every agent follows the same five steps:
 
 The recommendation agent adds a sixth step: the **policy guard** checks the decision against the score.
 
-### How a traced run flows (M3)
+### How a traced run flows
 
 ```mermaid
 sequenceDiagram
@@ -53,7 +53,7 @@ sequenceDiagram
     participant A as agent
     participant L as LLM (via UsageRecorder)
     participant S as JsonlTraceSink
-    CLI->>O: run_intake_and_enrichment(application, deps, tracer)
+    CLI->>O: run_case(application, deps, tracer)
     O->>T: span(step="intake", run=intake_agent, ...)
     T->>A: run(recorder)
     A->>L: complete(request)
@@ -61,8 +61,8 @@ sequenceDiagram
     A-->>T: ApplicantProfile (or an error)
     T->>S: emit(TraceEvent ok / failed)
     T-->>O: ApplicantProfile (or re-raise)
-    O->>T: span(step="enrichment", ...) and the same again
-    O-->>CLI: EnrichedCase
+    O->>T: span(...) again for enrichment, risk_scoring, recommendation
+    O-->>CLI: CaseResult (decision + recommendation)
     CLI->>CLI: print summary, render_trace(tracer.events)
 ```
 
@@ -156,7 +156,7 @@ Both inherit from `UnderwritingError` (`domain/errors.py`). Until M7, an error s
 
 | File | Contents |
 |---|---|
-| `orchestrator.py` | `PipelineDeps` holds the injected ports (LLM and the three data sources). `run_intake(application, deps, tracer)` and `run_enrichment(profile, deps, tracer)` each run one agent inside a tracer span. `run_intake_and_enrichment()` chains them, passing intake's `ApplicantProfile` to enrichment. Errors propagate for now; M7 adds retry and escalation here. |
+| `orchestrator.py` | `PipelineDeps` holds the injected ports (LLM and the three data sources). One function per step runs that agent inside a tracer span: `run_intake`, `run_enrichment`, `run_risk_scoring`, `run_recommendation`. `run_intake_and_enrichment()` chains the first two (used by `--step enrichment`). **`run_case(application, deps, tracer) -> CaseResult`** runs all four in order: profile, then enriched case, then assessment, then recommendation (which also receives the enriched case). Each step's trace input names the previous agent as its `source`. Errors propagate for now; M7 adds retry and escalation here. |
 
 ### `src/underwriting/agents/`
 
@@ -191,17 +191,19 @@ There is one file per agent: `intake.py`, `enrichment.py`, `risk_scoring.py`, `r
 | `usage.py` | `UsageRecorder(inner)` wraps any `LLMClient` and records each request (even if the call then fails) and each response (tokens, model). |
 | `trace_event.py` | The trace schema. `TraceEvent` (fields in section 1), `TokenUsage` (`input`, `output`, `total`, where total must equal the sum; build it with `TokenUsage.of(in, out)`), and `TraceStatus` (`ok`, `failed`; M7 adds retry statuses). |
 | `tracer.py` | `Tracer(sink, clock, trace_id, case_id)`. `span(step=, agent=, llm=, run=, input_summary=, summarise=, attempt=1)` runs one agent attempt and emits one event (see section 1). `events` holds every event so far, for rendering. |
-| `summaries.py` | `summarise_application`, `summarise_profile`, `summarise_enriched_case`: the small, masked dicts that go into a trace's `input` and `output`. |
+| `summaries.py` | `summarise_application`, `summarise_profile`, `summarise_enriched_case`, `summarise_assessment`, `summarise_recommendation`: the small, masked dicts that go into a trace's `input` and `output`. `summarise_case_result` is what the CLI prints at the end. |
 | `trace_render.py` | `render_trace(events)` returns the console table: one row per span with its input and output under it, and a totals line. |
 
 ### `src/underwriting/cli.py`
 
 | Function | Purpose |
 |---|---|
-| `main(argv, llm_factory, out, clock, new_trace_id)` | Parses `uw run --step {intake,enrichment} [--show-trace] [--trace-dir DIR] <file>`. Wires the real adapters (Anthropic, mock sources, JSONL sink, system clock). Returns exit code 0 (OK), 2 (permanent failure) or 3 (transient failure). |
+| `main(argv, llm_factory, out, clock, new_trace_id)` | Parses `uw run [--step {intake,enrichment,all}] [--show-trace] [--trace-dir DIR] <file>`. The default step is `all`. Wires the real adapters (Anthropic, mock sources, JSONL sink, system clock). Returns exit code 0 (OK), 2 (permanent failure) or 3 (transient failure). |
 | `load_application(path)` | Reads an application JSON file into a `RawApplication`. |
 | `run_intake(application, llm, out)` | Runs intake, then prints the profile (ID masked), tokens and cost. |
-| `run_traced_enrichment(application, deps, tracer, out, show_trace)` | Runs intake then enrichment through the orchestrator, prints the enriched-case summary, and prints the trace table if asked, on failure too. |
+| `run_traced_case(application, deps, tracer, out, show_trace)` | Runs the full pipeline and prints the case result (decision and rationale). |
+| `run_traced_enrichment(...)` | The same for intake then enrichment only. |
+| `_run_and_report(work, label, tracer, out, show_trace)` | Shared by both: runs the work, prints its summary or its error with the right exit code, then the trace table if asked (on failure too). |
 | `build_llm()` | Real wiring: loads `.env`, creates the Anthropic client, reads `UNDERWRITING_MODEL` and `UNDERWRITING_EFFORT`. |
 
 ### `tests/`
@@ -212,7 +214,7 @@ There is one file per agent: `intake.py`, `enrichment.py`, `risk_scoring.py`, `r
 | `samples.py` | Known messages for APP-001 (raw application, profile, records, enriched case, assessment) and scripted model replies, shared by the tests. |
 | `test_style_guard.py` | Enforces one assertion per test, no branching in tests, `ids=` on every parametrize, and the core import rule. |
 | `unit/` | Fast tests, no network, run in CI. Arrange, Act, Assert with one assertion each. |
-| `integration/` | Agents wired through the real orchestrator and tracer, with only the model scripted. Includes the schema test over every emitted trace event. |
+| `integration/` | Agents wired through the real orchestrator and tracer, with only the model scripted. `test_intake_to_enrichment.py` (M3) and `test_full_pipeline.py` (M4): order of the four spans, each handoff, the schema test over every emitted event, and the context-bleed tests. |
 | `eval/` | Slow, paid twins that run the real model. They are deselected by default and skipped without an API key. Run them with `pytest -m slow -rs tests/eval`. |
 
 ---
@@ -224,13 +226,21 @@ pip install -e ".[dev]"
 pytest                                  # unit tests (fast, free)
 pytest -m slow -rs tests/eval           # real model (needs ANTHROPIC_API_KEY in .env)
 uw run --step intake data/applications/app_001_low_risk.json
-uw run --step enrichment --show-trace data/applications/app_001_low_risk.json   # writes traces/APP-001.jsonl
+uw run --step enrichment --show-trace data/applications/app_001_low_risk.json   # first two agents
+uw run --show-trace data/applications/app_001_low_risk.json                     # full pipeline
 ruff format --check . && ruff check . && mypy --strict src tests
 ```
 
 ---
 
 ## 6. Changelog
+
+### M4: full four-agent pipeline
+
+- `run_case()` in `pipeline/orchestrator.py` runs intake, enrichment, risk scoring and recommendation in order and returns a `CaseResult`. New steps `run_risk_scoring` and `run_recommendation` are traced like the first two.
+- Summaries for the assessment, the recommendation and the final case result.
+- CLI: `uw run <file>` now runs the full pipeline by default (`--step all`).
+- Tests: 340 at 100% coverage. `tests/integration/test_full_pipeline.py` checks the four spans are in order and each step's input comes from the previous agent. It also checks **context bleed**: two different applicants run one after the other through the same model client, and neither the second trace nor the second case's prompts contain anything from the first.
 
 ### M3: two agents connected, with tracing
 

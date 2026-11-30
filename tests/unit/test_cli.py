@@ -7,7 +7,7 @@ from pathlib import Path
 import pytest
 
 from tests.fakes import FakeClock, ScriptedLLM
-from tests.samples import ENRICHMENT_REPLY
+from tests.samples import ENRICHMENT_REPLY, RECOMMENDATION_REPLY, RISK_REPLY
 from underwriting.cli import (
     EXIT_OK,
     EXIT_PERMANENT_FAILURE,
@@ -163,3 +163,50 @@ def test_main_enrichment_step_failure_still_shows_failed_span(tmp_path: Path) ->
     output = _run_enrichment_step(tmp_path, script, "--show-trace")[1]
 
     assert "err: TransientError: APITimeoutError" in output
+
+
+# ---------- full pipeline (default step) ----------
+FULL_SCRIPT: list[str | Exception] = [
+    EXTRACTION,
+    ENRICHMENT_REPLY,
+    RISK_REPLY,
+    RECOMMENDATION_REPLY,
+]
+
+
+def _run_full(tmp_path: Path, script: list[str | Exception], *flags: str) -> tuple[int, str]:
+    out = io.StringIO()
+    code = main(
+        ["run", "--trace-dir", str(tmp_path / "traces"), *flags, str(_write_application(tmp_path))],
+        llm_factory=lambda: ScriptedLLM(script),
+        out=out,
+        clock=FakeClock(),
+        new_trace_id=lambda: "trace-1",
+    )
+    return code, out.getvalue()
+
+
+def test_main_default_step_runs_full_pipeline(tmp_path: Path) -> None:
+    assert _run_full(tmp_path, FULL_SCRIPT)[0] == EXIT_OK
+
+
+def test_main_full_pipeline_prints_decision(tmp_path: Path) -> None:
+    assert '"decision": "approve"' in _run_full(tmp_path, FULL_SCRIPT)[1]
+
+
+def test_main_full_pipeline_trace_has_four_spans(tmp_path: Path) -> None:
+    assert "total  4 spans" in _run_full(tmp_path, FULL_SCRIPT, "--show-trace")[1]
+
+
+def test_main_full_pipeline_writes_four_trace_lines(tmp_path: Path) -> None:
+    _run_full(tmp_path, FULL_SCRIPT)
+
+    lines = (tmp_path / "traces" / "APP-001.jsonl").read_text().splitlines()
+
+    assert len(lines) == 4
+
+
+def test_main_full_pipeline_failure_returns_transient_exit_code(tmp_path: Path) -> None:
+    script: list[str | Exception] = [EXTRACTION, ENRICHMENT_REPLY, TransientError("timeout")]
+
+    assert _run_full(tmp_path, script)[0] == EXIT_TRANSIENT_FAILURE
