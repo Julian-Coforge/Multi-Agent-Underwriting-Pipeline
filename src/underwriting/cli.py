@@ -4,6 +4,7 @@ Usage:
     uw run --step intake data/applications/app_001_low_risk.json
     uw run --step enrichment --show-trace data/applications/app_001_low_risk.json
     uw run --show-trace data/applications/app_001_low_risk.json      (all four agents)
+    uw report traces                                                 (cost and latency)
 """
 
 import argparse
@@ -33,6 +34,7 @@ from underwriting.observability.tracer import Tracer
 from underwriting.observability.usage import UsageRecorder
 from underwriting.pipeline.orchestrator import PipelineDeps, run_case, run_intake_and_enrichment
 from underwriting.ports import Clock, LLMClient
+from underwriting.reporting.cost_report import build_report, load_events, render_report, verdict
 
 DEFAULT_MODEL = "claude-opus-5-5"
 DEFAULT_EFFORT = "low"
@@ -62,7 +64,7 @@ def run_intake(application: RawApplication, llm: LLMClient, out: TextIO) -> int:
 
     shown = profile.model_copy(update={"national_id": mask_identifier(profile.national_id)})
     print(f"intake_agent  {application.application_id}", file=out)
-    print(json.dumps(shown.model_dump(mode="json"), indent=2), file=out)
+    print(json.dumps(shown.model_dump(mode="json"), indent=2, ensure_ascii=False), file=out)
     for response in recorder.responses:
         cost = call_cost_usd(response.model, response.input_tokens, response.output_tokens)
         total = response.input_tokens + response.output_tokens
@@ -95,7 +97,7 @@ def _run_and_report(
         code = EXIT_TRANSIENT_FAILURE
     else:
         print(label, file=out)
-        print(json.dumps(summary, indent=2), file=out)
+        print(json.dumps(summary, indent=2, ensure_ascii=False), file=out)
         code = EXIT_OK
     if show_trace:
         print(render_trace(tracer.events), file=out)
@@ -167,7 +169,22 @@ def _parser() -> argparse.ArgumentParser:
     run.add_argument(
         "--trace-dir", type=Path, default=DEFAULT_TRACE_DIR, help="where JSONL traces go"
     )
+    report = commands.add_parser("report", help="cost and latency analysis from trace files")
+    report.add_argument(
+        "traces_dir", type=Path, nargs="?", default=DEFAULT_TRACE_DIR, help="folder of JSONL traces"
+    )
     return parser
+
+
+def run_report(traces_dir: Path, out: TextIO) -> int:
+    """Print per-agent and per-case cost and latency, and the real-time vs batch verdict."""
+    events = load_events(traces_dir)
+    if not events:
+        print(f"no trace events found in {traces_dir}", file=out)
+        return EXIT_PERMANENT_FAILURE
+    report = build_report(events)
+    print(render_report(report, verdict(report)), file=out)
+    return EXIT_OK
 
 
 def main(
@@ -178,6 +195,8 @@ def main(
     new_trace_id: Callable[[], str] = lambda: str(uuid.uuid4()),
 ) -> int:
     args = _parser().parse_args(argv)
+    if args.command == "report":
+        return run_report(args.traces_dir, out)
     application = load_application(args.application)
     if args.step == "intake":
         return run_intake(application, llm_factory(), out)

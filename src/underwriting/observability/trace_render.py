@@ -20,9 +20,9 @@ def _row(event: TraceEvent) -> str:
 
 
 def _detail(event: TraceEvent) -> list[str]:
-    lines = [f"       in : {json.dumps(event.input)}"]
+    lines = [f"       in : {json.dumps(event.input, ensure_ascii=False)}"]
     if event.output is not None:
-        lines.append(f"       out: {json.dumps(event.output)}")
+        lines.append(f"       out: {json.dumps(event.output, ensure_ascii=False)}")
     if event.error is not None:
         lines.append(f"       err: {event.error}")
     return lines

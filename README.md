@@ -24,11 +24,12 @@ Needs `ANTHROPIC_API_KEY` in `.env`. Each run makes real, billed model calls (ab
 uw run --step intake data/applications/app_001_low_risk.json
 uw run --step enrichment --show-trace data/applications/app_001_low_risk.json
 uw run --show-trace data/applications/app_001_low_risk.json
+uw report traces
 ```
 
 `--step intake` runs the intake agent alone and prints the extracted profile (national ID masked), the token counts and the cost.
 
-Without `--step` (or with `--step all`), the full pipeline runs: intake, enrichment, risk scoring and recommendation, ending with a decision of approve, deny or refer_to_human. `--step enrichment` runs only the first two. Every agent call is traced. Each run appends its trace events to `traces/<application_id>.jsonl` (change with `--trace-dir`). `--show-trace` also prints the trace as a table: agent, status, duration, tokens, cost, and the masked input and output of each step.
+Without `--step` (or with `--step all`), the full pipeline runs: intake, enrichment, risk scoring and recommendation, ending with a decision of approve, deny or refer_to_human. `--step enrichment` runs only the first two. Every agent call is traced. `uw report traces` reads the traces and prints cost and latency per agent and per case, with the real-time vs batch verdict explained in [docs/cost-latency.md](docs/cost-latency.md). Each run appends its trace events to `traces/<application_id>.jsonl` (change with `--trace-dir`). `--show-trace` also prints the trace as a table: agent, status, duration, tokens, cost, and the masked input and output of each step.
 
 ## Checks
 
@@ -56,6 +57,7 @@ pip-audit --skip-editable
 | `src/underwriting/cli.py` | `uw` entry point, the only place real dependencies are wired. |
 | `data/applications/` | Three mock applications: low risk (approve), high risk (deny), borderline (refer). |
 | `traces/` | Committed JSONL traces of the three real runs, one file per application. |
+| `src/underwriting/reporting/` | Cost and latency report built from trace files (`uw report`). |
 | `tests/eval/` | Slow, paid tests against the real model, deselected by default (`pytest -m slow -rs tests/eval`). |
 | `tests/unit/` | Fast AAA unit tests with fakes. |
 | `tests/integration/` | Agents wired through the real orchestrator and tracer, with a scripted model. |
