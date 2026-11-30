@@ -2,7 +2,7 @@
 
 This is a living document. It explains how the underwriting pipeline works, what each file and function does, and what changed in each milestone. Every milestone PR updates it. For the reasons behind decisions, see [PLAN.md](PLAN.md) and the ADRs in [adr/](adr/).
 
-**Current state (end of M4):** the full four-agent pipeline runs end to end with `uw run <file>`. Every agent call is traced to a JSONL file and an optional console table. Errors still stop the run; M7 adds retry and escalation.
+**Current state (end of M5):** the full four-agent pipeline runs end to end with `uw run <file>`. Every agent call is traced to a JSONL file and an optional console table. Three sample applications, one per outcome, have committed traces in `traces/`. Errors still stop the run; M7 adds retry and escalation.
 
 ---
 
@@ -219,7 +219,17 @@ There is one file per agent: `intake.py`, `enrichment.py`, `risk_scoring.py`, `r
 
 ---
 
-## 5. How to run
+## 5. Sample applications and their traces
+
+| File | Applicant (mock) | What the records show | Expected outcome |
+|---|---|---|---|
+| `app_001_low_risk.json` | APP-001, ID ending 6789 | Credit band A, no claims, 2004 brick house, not in a flood zone | approve |
+| `app_002_high_risk.json` | APP-002, ID ending 4321 | Credit band E with 2 defaults, 3 large claims (2 flood) that the applicant did **not** declare, 1955 timber house in a flood zone | deny |
+| `app_003_borderline.json` | APP-003, ID ending 3456 | Credit band C, one $18,500 kitchen-fire claim that the applicant **did** declare, 1978 masonry house | refer_to_human |
+
+The records come from `adapters/mock_sources.py`. Each real run appends one trace to `traces/<application_id>.jsonl`. The committed traces are the evidence for rubric line 5.
+
+## 6. How to run
 
 ```bash
 pip install -e ".[dev]"
@@ -233,7 +243,13 @@ ruff format --check . && ruff check . && mypy --strict src tests
 
 ---
 
-## 6. Changelog
+## 7. Changelog
+
+### M5: three traced applications
+
+- Added `data/applications/app_002_high_risk.json` and `app_003_borderline.json`, matching the high-risk and borderline mock applicants.
+- Added `tests/unit/data/test_sample_applications.py`: every sample file loads, its ID matches its file name, and its applicant and postcode exist in the mock sources.
+- Committed `traces/APP-001.jsonl`, `APP-002.jsonl` and `APP-003.jsonl` from real runs on Claude Opus 5.5: one approve, one deny, one refer.
 
 ### M4: full four-agent pipeline
 

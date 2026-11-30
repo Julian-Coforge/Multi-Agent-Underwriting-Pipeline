@@ -54,7 +54,8 @@ pip-audit --skip-editable
 | `src/underwriting/pipeline/` | The orchestrator: runs the agents in order and traces each call. |
 | `src/underwriting/observability/` | Trace schema, tracer and renderer, pricing, usage recording and identifier masking. |
 | `src/underwriting/cli.py` | `uw` entry point, the only place real dependencies are wired. |
-| `data/applications/` | Mock applications. |
+| `data/applications/` | Three mock applications: low risk (approve), high risk (deny), borderline (refer). |
+| `traces/` | Committed JSONL traces of the three real runs, one file per application. |
 | `tests/eval/` | Slow, paid tests against the real model, deselected by default (`pytest -m slow -rs tests/eval`). |
 | `tests/unit/` | Fast AAA unit tests with fakes. |
 | `tests/integration/` | Agents wired through the real orchestrator and tracer, with a scripted model. |
