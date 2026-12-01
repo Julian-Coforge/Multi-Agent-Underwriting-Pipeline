@@ -234,7 +234,7 @@ def test_escalation_event_is_emitted_to_sink() -> None:
     assert len(sink.events) == 1
 
 
-# ---------- backoff (review item 14) ----------
+# ---------- backoff: waits count in case latency ----------
 def _backoff_event() -> TraceEvent:
     tracer = _tracer()
     tracer.record_backoff("risk_scoring", 2, 1.0)

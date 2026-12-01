@@ -59,7 +59,7 @@ def test_intake_agent_application_id_comes_from_input_not_model() -> None:
     assert intake_agent(APPLICATION, llm).application_id == "APP-001"
 
 
-# ---------- form fields are the source of truth (review item 8) ----------
+# ---------- the form is the source of truth for the ID that keys the lookups ----------
 FORM_APPLICATION = APPLICATION.model_copy(
     update={"form_fields": {"national_id": "123-45-6789", "coverage_requested": "Home"}}
 )

@@ -429,7 +429,7 @@ def test_main_compare_single_folder_is_usage_error(tmp_path: Path) -> None:
         _compare(tmp_path, "all-opus")
 
 
-# ---------- request timeout (review items 1 and 3) ----------
+# ---------- request timeout: a hung call must not block the case ----------
 def _timeouts_passed(tmp_path: Path, *flags: str) -> list[float]:
     seen: list[float] = []
 

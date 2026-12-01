@@ -145,23 +145,90 @@ def test_complete_without_text_block_raises_transient_error() -> None:
         adapter.complete(REQUEST)
 
 
-# ---------- every SDK error is classified (review item 1) ----------
-SDK_ERROR_CLASSES = sorted(
-    (
-        value
-        for value in vars(anthropic).values()
-        if isinstance(value, type) and issubclass(value, anthropic.AnthropicError)
-    ),
-    key=lambda cls: cls.__name__,
-)
+# ---------- every SDK error class has a reviewed classification ----------
+T, P = TransientError, PermanentError
+
+# Every error class the pinned SDK exports, with the HTTP status the SDK raises it for
+# (None: not an HTTP error) and the category we expect. A class missing from this table
+# fails the build, so an SDK upgrade cannot add an error nobody has classified.
+EXPECTED_SDK_ERRORS: dict[str, tuple[int | None, type[Exception]]] = {
+    # not HTTP errors
+    "AnthropicError": (None, P),
+    "APIError": (None, P),
+    "APIConnectionError": (None, T),
+    "APITimeoutError": (None, T),
+    "APIResponseValidationError": (200, P),
+    "APIWebhookValidationError": (None, P),
+    "CredentialsError": (None, P),
+    "IdentityTokenFileError": (None, P),
+    "WorkloadIdentityError": (None, P),
+    "RetryableError": (None, T),
+    # generic status error: classified by its status
+    "APIStatusError": (500, T),
+    # 4xx: the request or the account must change, so retrying cannot help
+    "BadRequestError": (400, P),
+    "CMEKKeyDisabledError": (400, P),
+    "CMEKKeyNetworkBlockedError": (400, P),
+    "ClaudeCodeKeyCreatorNotMemberError": (400, P),
+    "ClaudeCodeVersionTooOldError": (400, P),
+    "OrganizationOnHoldError": (400, P),
+    "OrganizationTypeNotSupportedError": (400, P),
+    "ParentOrganizationRequiredError": (400, P),
+    "RequestBodyEncodingInvalidError": (400, P),
+    "RequestBodyEncodingUnsupportedError": (400, P),
+    "WorkspaceHumanReviewDisabledError": (400, P),
+    "AuthenticationError": (401, P),
+    "PaymentRequiredError": (402, P),
+    "LinkedOrganizationBillingUnavailableError": (402, P),
+    "LinkedOrganizationSpendLimitReachedError": (402, P),
+    "PermissionDeniedError": (403, P),
+    "SandboxEgressRestrictedError": (403, P),
+    "NotFoundError": (404, P),
+    "PreconditionFailedError": (412, P),
+    "ContentTooLargeError": (413, P),
+    "RequestTooLargeError": (413, P),
+    "RequestBodyTooLargeAfterDecodingError": (413, P),
+    "UnprocessableEntityError": (422, P),
+    "RequestHeaderFieldsTooLargeError": (431, P),
+    "ClientClosedRequestError": (499, P),
+    # 4xx worth retrying: the same request can succeed shortly
+    "RequestTimeoutError": (408, T),
+    "ConflictError": (409, T),
+    "RateLimitError": (429, T),
+    "RampLimitExceededError": (429, T),
+    # 429s that do not clear within the backoff window
+    "EnforcedSpendLimitReachedError": (429, P),
+    "ContractSpendLimitReachedError": (429, P),
+    # 5xx: server-side and usually temporary
+    "InternalServerError": (500, T),
+    "HTTPNotImplementedError": (501, P),
+    "ServiceUnavailableError": (503, T),
+    "CMEKContextUnavailableError": (503, T),
+    "CMEKKeyUnreachableError": (503, T),
+    "StorageNotReadyError": (503, T),
+    "GatewayTimeoutError": (504, T),
+    "DeadlineExceededError": (504, T),
+    "OverloadedError": (529, T),
+}
+
+SDK_ERROR_NAMES = {
+    name
+    for name, value in vars(anthropic).items()
+    if isinstance(value, type) and issubclass(value, anthropic.AnthropicError)
+}
 
 
-def _instance_of(error_class: Any) -> Exception:
+def _instance_of(error_class: Any, status: int | None) -> Exception:
     """Build an SDK error the way the SDK does, whatever its constructor needs."""
+    response_status = 500 if status is None else status
     constructors: list[Callable[[], Exception]] = [
-        lambda: error_class("e", response=httpx2.Response(500, request=HTTP_REQUEST), body=None),
+        lambda: error_class(
+            "e", response=httpx2.Response(response_status, request=HTTP_REQUEST), body=None
+        ),
         lambda: error_class(request=HTTP_REQUEST),
-        lambda: error_class(response=httpx2.Response(200, request=HTTP_REQUEST), body=None),
+        lambda: error_class(
+            response=httpx2.Response(response_status, request=HTTP_REQUEST), body=None
+        ),
         lambda: error_class("e", request=HTTP_REQUEST, body=None),
         lambda: error_class("e"),
     ]
@@ -176,9 +243,31 @@ def _first_that_builds(constructors: list[Callable[[], Exception]]) -> Iterator[
             continue
 
 
-@pytest.mark.parametrize("error_class", SDK_ERROR_CLASSES, ids=lambda cls: cls.__name__)
-def test_classify_sdk_error_maps_every_sdk_error_class(error_class: type[Exception]) -> None:
-    assert classify_sdk_error(_instance_of(error_class)) in (TransientError, PermanentError)
+def test_every_sdk_error_class_has_an_expected_classification() -> None:
+    unclassified = SDK_ERROR_NAMES - EXPECTED_SDK_ERRORS.keys()
+
+    assert unclassified == set()
+
+
+def test_expected_classifications_name_only_real_sdk_errors() -> None:
+    unknown = EXPECTED_SDK_ERRORS.keys() - SDK_ERROR_NAMES
+
+    assert unknown == set()
+
+
+@pytest.mark.parametrize(
+    ("name", "status", "expected"),
+    [(name, status, expected) for name, (status, expected) in sorted(EXPECTED_SDK_ERRORS.items())],
+    ids=sorted(EXPECTED_SDK_ERRORS),
+)
+def test_classify_sdk_error_maps_sdk_error_to_expected_category(
+    name: str, status: int | None, expected: type[Exception]
+) -> None:
+    error = _instance_of(getattr(anthropic, name), status)
+
+    result = classify_sdk_error(error)
+
+    assert result is expected
 
 
 STATUS_CLASSIFICATION = [
@@ -193,6 +282,7 @@ STATUS_CLASSIFICATION = [
     (422, PermanentError),
     (429, TransientError),
     (500, TransientError),
+    (501, PermanentError),
     (502, TransientError),
     (503, TransientError),
     (504, TransientError),

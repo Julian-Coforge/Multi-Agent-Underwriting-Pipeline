@@ -1,4 +1,4 @@
-"""Failures from outside the model fault injector (review items 1 and 2).
+"""Failures from outside the model fault injector: the real SDK, a data source, a bug.
 
 A real SDK timeout raised at the HTTP layer, a data source timing out mid-enrichment,
 and an unclassified exception: each must end with the case referred to a human,

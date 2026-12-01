@@ -100,7 +100,7 @@ def test_each_span_input_names_the_previous_agent(span: int, source: str) -> Non
 
 
 def test_recommendation_input_shows_the_enriched_case_it_received() -> None:
-    # Review item 13: the agent receives the assessment and the enriched case.
+    # The recommendation agent receives the assessment and the enriched case.
     assert TRACER.events[3].input["enriched_case"]["source"] == "enrichment_agent"
 
 

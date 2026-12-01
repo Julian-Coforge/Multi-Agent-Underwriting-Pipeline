@@ -82,6 +82,6 @@ These are options, none of them measured here. Each would need an eval before ad
 ## Caveats
 
 - Three cases is a small sample. The figures show the order of magnitude, not a production SLA.
-- Retries add cost and time. A retry after a bad answer is a full extra call, about $0.008. A retry after a timeout costs time instead: each model request has a 60 s client timeout (`--request-timeout`, much shorter than the SDK default), so a step that keeps timing out escalates after at most 3 × 60 s plus 1.5 s of backoff, just over 3 minutes. The backoff waits are traced as their own events, so they count in the per-case latency.
+- Retries add cost and time. A retry after a bad answer is a full extra call, about $0.008. A retry after a timeout costs time instead: each model request has a 60 s client timeout (`--request-timeout`, much shorter than the SDK default), so a step that keeps timing out escalates after at most 3 × 60 s plus 1.5 s of backoff, just over 3 minutes. The backoff waits are traced as their own events, so they count in the per-case latency. Cost under timeouts is a lower bound: a timed-out attempt is recorded as 0 tokens, but with a real 60 s timeout the server may already have processed, and billed, the request.
 - Latency was measured from a laptop over the public internet and includes network time.
 - The Haiku figures re-price Opus token counts. They are a cost comparison, not a measured Haiku run. A measured comparison is in [model-routing.md](model-routing.md).

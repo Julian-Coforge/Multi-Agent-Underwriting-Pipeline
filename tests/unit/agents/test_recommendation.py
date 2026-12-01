@@ -101,7 +101,7 @@ def test_recommendation_agent_approval_of_middle_score_raises_transient_error() 
 
 DENIAL = {"decision": "deny", "rationale": "Material risk."}
 
-# Review items 5 and 6: the guard at the exact band edges, one step either side, and
+# The policy guard at the exact band edges, one step either side, and
 # a denial in the refer-only band (a borderline applicant must never be denied silently).
 BLOCKED_DECISIONS = [
     (0.4, APPROVAL),

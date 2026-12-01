@@ -16,17 +16,19 @@ from underwriting.ports import LLMRequest, LLMResponse
 Effort = Literal["low", "medium", "high", "xhigh", "max"]
 
 # Retryable by our own policy (M7): the request may succeed on another attempt.
-# Classified by type first, then by HTTP status, so a new SDK subclass of a known
-# status still lands on the right side (review: every SDK error must be classified).
+# Classified by type first, then by HTTP status. Every SDK error class must have an
+# expected category in the adapter tests, so a new class fails the build until classified.
 _TRANSIENT_ERRORS: tuple[type[Exception], ...] = (
     anthropic.APIConnectionError,  # includes APITimeoutError (a client-side timeout)
     anthropic.RetryableError,
 )
 _TRANSIENT_STATUSES = frozenset({408, 409, 429})  # request timeout, conflict, rate limit
-# A spend limit is reported as a 429 but does not clear within our backoff window.
+# A spend limit is reported as a 429 but does not clear within our backoff window,
+# and a 501 means the endpoint does not exist, so retrying cannot help.
 _PERMANENT_DESPITE_STATUS: tuple[type[Exception], ...] = (
     anthropic.EnforcedSpendLimitReachedError,
     anthropic.ContractSpendLimitReachedError,
+    anthropic.HTTPNotImplementedError,
 )
 
 

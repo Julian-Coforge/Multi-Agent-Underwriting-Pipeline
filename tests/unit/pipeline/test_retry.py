@@ -162,7 +162,7 @@ def test_single_attempt_policy_escalates_without_waiting() -> None:
     assert sleeper.waits == []
 
 
-# ---------- unclassified exceptions (review item 1) ----------
+# ---------- unclassified exceptions escalate instead of crashing the case ----------
 UNCLASSIFIED_ESCALATION = _escalation(_FailingAttempts([KeyError("surprise")]))
 
 
