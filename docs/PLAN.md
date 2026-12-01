@@ -251,14 +251,14 @@ Deadline Friday 4 December 2026. M8 is set for Friday morning so a slipped miles
 
 One PDF, in this order. Tick each when the screenshot is captured into `docs/screenshots/`.
 
-- [ ] 1. ADR-0001: state/memory decision and rationale (M0)
-- [ ] 2. Each agent's unit test file and `pytest tests/unit/agents -v` passing (M1, M2)
-- [ ] 3. `orchestrator.py` and the handoff types showing message passing (M4)
-- [ ] 4. Tracing implementation: `tracer.py`, trace event schema (M3)
-- [ ] 5. Full rendered traces for 3 mock applications: approve, deny, refer (M5)
-- [ ] 6. `uw report` cost/latency table and the written real-time vs batch analysis (M6)
-- [ ] 7. Fault injection, handling code, terminal output of retry then recovery and of retry then escalation, with exit code (M7)
-- [ ] 8. Green GitHub Actions run (M8)
+- [x] 1. ADR-0001: state/memory decision and rationale (M0)
+- [x] 2. Each agent's unit test file and `pytest tests/unit/agents -v` passing (M1, M2)
+- [x] 3. `orchestrator.py` and the handoff types showing message passing (M4)
+- [x] 4. Tracing implementation: `tracer.py`, trace event schema (M3)
+- [x] 5. Full rendered traces for 3 mock applications: approve, deny, refer (M5)
+- [x] 6. `uw report` cost/latency table and the written real-time vs batch analysis (M6)
+- [x] 7. Fault injection, handling code, terminal output of retry then recovery and of retry then escalation, with exit code (M7)
+- [x] 8. Green GitHub Actions run (M8)
 
 Screenshot rules: dark-on-light terminal, font large enough to read at PDF scale, no API key or `.env` visible, and a caption naming the rubric line on each page.
 
