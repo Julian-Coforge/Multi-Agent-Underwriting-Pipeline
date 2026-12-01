@@ -7,6 +7,9 @@ Usage:
     uw report traces                                                 (cost and latency)
     uw run --show-trace --inject-fault risk_scoring=2 <file>         (recovers on attempt 3)
     uw run --show-trace --inject-fault risk_scoring=3 <file>         (escalates to a human)
+    uw run --routing mixed --trace-dir traces/routing/mixed <file>   (Haiku intake/enrichment)
+    uw run --model intake=claude-haiku-5-5 <file>                    (override one agent's model)
+    uw compare traces/routing/all-opus traces/routing/mixed          (first folder is the baseline)
 """
 
 import argparse
@@ -18,18 +21,20 @@ from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any, TextIO, cast
 
-from underwriting.adapters.fault_injection import STEPS, FaultInjectingLLM
+from underwriting.adapters.fault_injection import FaultInjectingLLM
 from underwriting.adapters.jsonl_trace_sink import JsonlTraceSink
 from underwriting.adapters.mock_sources import (
     InMemoryClaimsHistory,
     InMemoryCreditBureau,
     InMemoryPropertyData,
 )
+from underwriting.adapters.model_router import routed_llm
 from underwriting.adapters.system_clock import SystemClock
 from underwriting.adapters.system_sleeper import SystemSleeper
 from underwriting.agents.intake import intake_agent
 from underwriting.domain.errors import PermanentError, TransientError
 from underwriting.domain.models import RawApplication
+from underwriting.model_routing import ROUTING_PRESETS, describe_routing, resolve_routing
 from underwriting.observability.masking import mask_identifier
 from underwriting.observability.pricing import call_cost_usd
 from underwriting.observability.summaries import summarise_case_result, summarise_enriched_case
@@ -40,6 +45,8 @@ from underwriting.pipeline.orchestrator import PipelineDeps, run_case, run_intak
 from underwriting.pipeline.retry import StepEscalatedError
 from underwriting.ports import Clock, LLMClient, Sleeper
 from underwriting.reporting.cost_report import build_report, load_events, render_report, verdict
+from underwriting.reporting.routing_comparison import render_comparison, summarise_configuration
+from underwriting.steps import STEPS
 
 DEFAULT_MODEL = "claude-opus-5-5"
 DEFAULT_EFFORT = "low"
@@ -144,7 +151,16 @@ def run_traced_case(
     )
 
 
-def build_llm() -> LLMClient:  # pragma: no cover - real network wiring, exercised by eval tests
+def configured_default_model() -> str:  # pragma: no cover - reads the real .env
+    """The model every agent uses unless routing says otherwise (``UNDERWRITING_MODEL``)."""
+    from dotenv import load_dotenv
+
+    load_dotenv()
+    return os.environ.get("UNDERWRITING_MODEL", DEFAULT_MODEL)
+
+
+def build_llm(model: str) -> LLMClient:  # pragma: no cover - real network wiring, eval tests
+    """One Claude client for one model. Routing calls this once per distinct model."""
     import anthropic
     from dotenv import load_dotenv
 
@@ -152,7 +168,6 @@ def build_llm() -> LLMClient:  # pragma: no cover - real network wiring, exercis
 
     load_dotenv()
     client = anthropic.Anthropic(max_retries=0, timeout=REQUEST_TIMEOUT_SECONDS)
-    model = os.environ.get("UNDERWRITING_MODEL", DEFAULT_MODEL)
     effort = cast(Effort, os.environ.get("UNDERWRITING_EFFORT", DEFAULT_EFFORT))
     return AnthropicLLM(client, model=model, effort=effort)
 
@@ -162,6 +177,13 @@ def _fault(value: str) -> tuple[str, int]:
     if not separator or step not in STEPS or not count.isdigit():
         raise argparse.ArgumentTypeError(f"expected STEP=N with STEP in {STEPS}, got {value!r}")
     return step, int(count)
+
+
+def _step_model(value: str) -> tuple[str, str]:
+    step, separator, model = value.partition("=")
+    if not separator or step not in STEPS or not model:
+        raise argparse.ArgumentTypeError(f"expected STEP=MODEL with STEP in {STEPS}, got {value!r}")
+    return step, model
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -190,11 +212,50 @@ def _parser() -> argparse.ArgumentParser:
     run.add_argument(
         "--trace-dir", type=Path, default=DEFAULT_TRACE_DIR, help="where JSONL traces go"
     )
+    run.add_argument(
+        "--routing",
+        choices=sorted(ROUTING_PRESETS),
+        default=None,
+        help=(
+            "per-agent model preset: all-opus, all-haiku, or mixed (Haiku for intake and "
+            "enrichment, Opus for risk scoring and recommendation); default: every agent "
+            "uses UNDERWRITING_MODEL"
+        ),
+    )
+    run.add_argument(
+        "--model",
+        action="append",
+        default=[],
+        metavar="STEP=MODEL",
+        type=_step_model,
+        help="use MODEL for one agent, applied after --routing; repeatable",
+    )
     report = commands.add_parser("report", help="cost and latency analysis from trace files")
     report.add_argument(
         "traces_dir", type=Path, nargs="?", default=DEFAULT_TRACE_DIR, help="folder of JSONL traces"
     )
+    compare = commands.add_parser(
+        "compare", help="compare model-routing configurations, one trace folder each"
+    )
+    compare.add_argument(
+        "traces_dirs",
+        type=Path,
+        nargs="+",
+        help="two or more folders of JSONL traces; the first is the baseline",
+    )
     return parser
+
+
+def run_compare(traces_dirs: Sequence[Path], out: TextIO) -> int:
+    """Print cost, latency and decision agreement for each folder against the first."""
+    loaded = [(directory, load_events(directory)) for directory in traces_dirs]
+    empty = [str(directory) for directory, events in loaded if not events]
+    if empty:
+        print(f"no trace events found in {', '.join(empty)}", file=out)
+        return EXIT_PERMANENT_FAILURE
+    summaries = [summarise_configuration(directory.name, events) for directory, events in loaded]
+    print(render_comparison(summaries), file=out)
+    return EXIT_OK
 
 
 def run_report(traces_dir: Path, out: TextIO) -> int:
@@ -210,22 +271,34 @@ def run_report(traces_dir: Path, out: TextIO) -> int:
 
 def main(
     argv: Sequence[str] | None = None,
-    llm_factory: Callable[[], LLMClient] = build_llm,
+    llm_factory: Callable[[str], LLMClient] = build_llm,
     out: TextIO = sys.stdout,
     clock: Clock | None = None,
     new_trace_id: Callable[[], str] = lambda: str(uuid.uuid4()),
     sleeper: Sleeper | None = None,
+    default_model: Callable[[], str] = configured_default_model,
 ) -> int:
-    args = _parser().parse_args(argv)
+    """Entry point. ``llm_factory`` builds a client for a model ID; tests pass a fake."""
+    parser = _parser()
+    args = parser.parse_args(argv)
     if args.command == "report":
         return run_report(args.traces_dir, out)
+    if args.command == "compare":
+        if len(args.traces_dirs) < 2:
+            parser.error("compare needs at least two trace folders")
+        return run_compare(args.traces_dirs, out)
+    try:
+        plan = resolve_routing(default_model(), args.routing, args.model)
+    except ValueError as error:
+        parser.error(str(error))
     application = load_application(args.application)
+    print(f"models  {describe_routing(plan)}", file=out)
+    llm = routed_llm(plan, llm_factory)
     if args.step == "intake":
-        return run_intake(application, llm_factory(), out)
+        return run_intake(application, llm, out)
 
     sink = JsonlTraceSink(args.trace_dir)
     tracer = Tracer(sink, clock or SystemClock(), new_trace_id(), application.application_id)
-    llm = llm_factory()
     if args.inject_fault:
         llm = FaultInjectingLLM(llm, dict(args.inject_fault))
     deps = PipelineDeps(

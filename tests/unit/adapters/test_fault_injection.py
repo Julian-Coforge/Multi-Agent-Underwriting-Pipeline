@@ -5,7 +5,7 @@ import contextlib
 import pytest
 
 from tests.fakes import ScriptedLLM
-from underwriting.adapters.fault_injection import FaultInjectingLLM, step_of
+from underwriting.adapters.fault_injection import FaultInjectingLLM
 from underwriting.domain.errors import TransientError
 from underwriting.ports import LLMRequest
 
@@ -26,10 +26,6 @@ def _inner_calls_after_two_faults() -> int:
             llm.complete(RISK)
     llm.complete(RISK)
     return len(inner.requests)
-
-
-def test_step_of_strips_prompt_version_suffix() -> None:
-    assert step_of(RISK) == "risk_scoring"
 
 
 def test_faulted_step_raises_transient_error() -> None:

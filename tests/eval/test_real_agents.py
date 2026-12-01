@@ -22,7 +22,7 @@ from underwriting.adapters.mock_sources import (
 from underwriting.agents.enrichment import enrichment_agent
 from underwriting.agents.recommendation import recommendation_agent
 from underwriting.agents.risk_scoring import risk_scoring_agent
-from underwriting.cli import build_llm
+from underwriting.cli import build_llm, configured_default_model
 from underwriting.domain.models import (
     ApplicantProfile,
     CoverageType,
@@ -71,7 +71,7 @@ def _enrich(profile: ApplicantProfile, llm: LLMClient) -> EnrichedCase:
 # One paid chain per applicant, shared by every assertion below.
 @pytest.fixture(scope="module")
 def llm() -> LLMClient:
-    return build_llm()
+    return build_llm(configured_default_model())
 
 
 @pytest.fixture(scope="module")

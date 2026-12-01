@@ -31,6 +31,15 @@ def _price_for(model: str, prices: dict[str, ModelPrice]) -> ModelPrice:
     raise ValueError(f"no price configured for model {model!r}")
 
 
+def is_priced(model: str, prices: dict[str, ModelPrice] = PRICES) -> bool:
+    """True when a cost can be computed for ``model``, so routing can reject it up front."""
+    try:
+        _price_for(model, prices)
+    except ValueError:
+        return False
+    return True
+
+
 def call_cost_usd(
     model: str,
     input_tokens: int,

@@ -1,11 +1,12 @@
 """Deterministic fakes shared by unit and integration tests. No network, no clock."""
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
 
 from underwriting.domain.models import PropertyReport
 from underwriting.observability.trace_event import TraceEvent
 from underwriting.ports import LLMClient, LLMRequest, LLMResponse
+from underwriting.steps import step_of
 
 FAKE_MODEL = "claude-opus-5-5"
 
@@ -22,8 +23,10 @@ class ScriptedLLM:
         script: Sequence[str | Exception],
         input_tokens: int = 700,
         output_tokens: int = 200,
+        model: str = FAKE_MODEL,
     ) -> None:
         self._script = list(script)
+        self._model = model
         self._input_tokens = input_tokens
         self._output_tokens = output_tokens
         self.requests: list[LLMRequest] = []
@@ -37,8 +40,35 @@ class ScriptedLLM:
             content=step,
             input_tokens=self._input_tokens,
             output_tokens=self._output_tokens,
-            model=FAKE_MODEL,
+            model=self._model,
         )
+
+
+class ReplyByStepLLM:
+    """Answers each request with the reply for its step, as ``model``.
+
+    Unlike ``ScriptedLLM`` the order of calls does not matter, so one fake serves
+    any routing plan: each model client answers whichever steps are routed to it.
+    """
+
+    def __init__(self, replies_by_step: Mapping[str, str], model: str = FAKE_MODEL) -> None:
+        self._replies = dict(replies_by_step)
+        self._model = model
+
+    def complete(self, request: LLMRequest) -> LLMResponse:
+        return LLMResponse(
+            content=self._replies[step_of(request)],
+            input_tokens=700,
+            output_tokens=200,
+            model=self._model,
+        )
+
+
+class ExplodingLLM:
+    """Fails the test if called. Proves a request was routed elsewhere."""
+
+    def complete(self, request: LLMRequest) -> LLMResponse:
+        raise AssertionError(f"this model must not be called ({request.prompt_version})")
 
 
 class ExplodingPropertyData:

@@ -4,6 +4,8 @@ This is a living document. It explains how the underwriting pipeline works, what
 
 **Current state (end of M8, submitted):** the full four-agent pipeline runs end to end with `uw run <file>`. Every agent call is traced to a JSONL file and an optional console table. Three sample applications, one per outcome, have committed traces in `traces/`, and `uw report` turns those traces into a cost and latency analysis ([cost-latency.md](cost-latency.md)). A failing step is retried with backoff (3 attempts, waits of 0.5 s then 1.0 s); if it still fails, the case is escalated: it is referred to a human with the failed step recorded, and no later agent runs.
 
+**Optional extra (M9, after submission):** each agent can run on its own model. `uw run --routing mixed` sends intake and enrichment to Claude Haiku 5.5 and keeps risk scoring and recommendation on Claude Opus 5.5; `--routing all-opus` and `--routing all-haiku` are the two comparison points, and `--model STEP=MODEL` overrides one agent. `uw compare` puts the three configurations side by side on cost, latency and decision agreement ([model-routing.md](model-routing.md)).
+
 ---
 
 ## 1. The big picture
@@ -165,6 +167,16 @@ PermanentError on any attempt: status "failed", escalate at once (no retry, no w
 | `errors.py` | `UnderwritingError`, `TransientError`, `PermanentError` (see section 3). |
 | `policy.py` | `allowed_decisions(risk_score)` returns the decisions the policy allows. Below `APPROVE_BELOW` (0.4): approve or refer. From 0.4 to `DENY_ABOVE` (0.7): refer only. Above 0.7: deny or refer. Referral is always allowed. |
 
+### `src/underwriting/steps.py` and `src/underwriting/model_routing.py` (M9)
+
+| Name | Purpose |
+|---|---|
+| `steps.STEPS` | The four step names in pipeline order. Moved here from `fault_injection.py` in M9 so that fault injection and model routing share it without importing each other. |
+| `steps.step_of(request)` | The step that sent a request, read from its prompt version (`risk_scoring_v1` is `risk_scoring`). |
+| `model_routing.ROUTING_PRESETS` | `all-opus`, `all-haiku` and `mixed` (Haiku 5.5 for intake and enrichment, Opus 5.5 for risk scoring and recommendation). |
+| `model_routing.resolve_routing(default_model, preset, overrides)` | Builds the step-to-model plan: the default model for every step, then the preset, then each `STEP=MODEL` override. An unknown preset, unknown step or unpriced model raises `ValueError` before any paid call. |
+| `model_routing.describe_routing(plan)` | The `models  intake=... recommendation=...` line the CLI prints at the start of a run. |
+
 ### `src/underwriting/ports.py`
 
 | Name | Purpose |
@@ -203,7 +215,8 @@ There is one file per agent: `intake.py`, `enrichment.py`, `risk_scoring.py`, `r
 | File | Contents |
 |---|---|
 | `anthropic_llm.py` | `AnthropicLLM(client, model, effort="low")`. Its `complete()` calls `messages.create` with a JSON-schema output format and maps SDK exceptions to `TransientError` or `PermanentError`. The SDK's own retries are off (`max_retries=0`) so that our retry layer sees and traces every attempt. |
-| `fault_injection.py` | `FaultInjectingLLM(inner, {step: n})` fails the first n calls for a step with a `TransientError` ("injected fault: simulated timeout"), before any request is sent. The step comes from the prompt version (`risk_scoring_v1` is `risk_scoring`). Used by `--inject-fault` and the M7 tests. |
+| `fault_injection.py` | `FaultInjectingLLM(inner, {step: n})` fails the first n calls for a step with a `TransientError` ("injected fault: simulated timeout"), before any request is sent. The step comes from `steps.step_of`. It wraps the model router, so faults and routing combine. Used by `--inject-fault` and the M7 tests. |
+| `model_router.py` | `ModelRoutingLLM({step: client})` is one `LLMClient` that forwards each request to the client for its step (M9). It requires a client for every step. `routed_llm(plan, client_for_model)` builds it from a step-to-model plan with one client per distinct model, so an all-Opus plan opens one connection. Agents and the orchestrator are unchanged; the trace records the model that actually answered each span. |
 | `system_sleeper.py` | `SystemSleeper`: the real wait between retries (`time.sleep`). |
 | `jsonl_trace_sink.py` | `JsonlTraceSink(directory)`. `emit(event)` appends one JSON line to `<directory>/<case_id>.jsonl`; `path_for(case_id)` gives that path. It is append-only: re-running a case adds a new trace with a new `trace_id`. |
 | `system_clock.py` | `SystemClock`: `now()` returns UTC wall time for timestamps; `monotonic_ms()` is used for durations. |
@@ -214,7 +227,7 @@ There is one file per agent: `intake.py`, `enrichment.py`, `risk_scoring.py`, `r
 | File | Contents |
 |---|---|
 | `masking.py` | `mask_identifier(value)` keeps the last 4 characters: `123-45-6789` becomes `***-**-6789`. |
-| `pricing.py` | `PRICES` per model, and `call_cost_usd(model, input_tokens, output_tokens)`. Dated or suffixed model IDs are priced as their base model. |
+| `pricing.py` | `PRICES` per model, and `call_cost_usd(model, input_tokens, output_tokens)`. Dated or suffixed model IDs are priced as their base model. `is_priced(model)` lets routing reject an unpriced model up front (M9). |
 | `usage.py` | `UsageRecorder(inner)` wraps any `LLMClient` and records each request (even if the call then fails) and each response (tokens, model). |
 | `trace_event.py` | The trace schema. `TraceEvent` (fields in section 1), `TokenUsage` (`input`, `output`, `total`, where total must equal the sum; build it with `TokenUsage.of(in, out)`), and `TraceStatus`: `ok`, `retry` (failed, another attempt follows), `failed` (failed, no attempt follows) and `escalated` (the orchestrator's hand-off to a human). |
 | `tracer.py` | `Tracer(sink, clock, trace_id, case_id)`. `span(step=, agent=, llm=, run=, input_summary=, summarise=, attempt=1, retry_follows=False)` runs one agent attempt and emits one event (see section 1); a `TransientError` with `retry_follows` is marked `retry`. `record_escalation(step, attempts, error)` emits the orchestrator's `escalated` event (zero tokens and cost). `events` holds every event so far, for rendering. |
@@ -226,29 +239,32 @@ There is one file per agent: `intake.py`, `enrichment.py`, `risk_scoring.py`, `r
 | File | Contents |
 |---|---|
 | `cost_report.py` | `load_events(directory)` reads every `*.jsonl` trace. `agent_stats(events)` gives per-agent means (tokens, cost, latency) and each agent's share of total time. `case_stats(events)` gives one row per trace (latency, tokens, cost, decision, and the same tokens repriced on Haiku 5.5). `build_report(events)` adds the mean cost, mean and p95 latency (`percentile`, nearest rank) and the slowest agent. `verdict(report)` applies the plan's pre-written rule (real-time only if p95 is 5 s or less; batch if 10,000 cases a month fit the $0.05-per-case budget) and projects monthly cost, standard and through the Batches API. `render_report(report, verdict)` prints it. The budget constants at the top are copied from `docs/PLAN.md`. |
+| `routing_comparison.py` (M9) | `latest_trace_per_case(events)` keeps only each case's most recent run. `summarise_configuration(name, events)` reuses `build_report` to give one configuration's mean cost, mean and p95 latency, the model that answered each step, and the decision per case. `decision_agreement(baseline, candidate)` counts the shared cases with the same decision and lists the ones that differ. `cost_change(baseline, candidate)` is the fractional saving. `render_comparison(configurations)` prints the table (the first configuration is the baseline) and states that agreement is consistency, not accuracy. |
 
 ### `src/underwriting/cli.py`
 
 | Function | Purpose |
 |---|---|
-| `main(argv, llm_factory, out, clock, new_trace_id, sleeper)` | Parses `uw run [--step {intake,enrichment,all}] [--show-trace] [--trace-dir DIR] [--inject-fault STEP=N] <file>`. The default step is `all`. Wires the real adapters (Anthropic, mock sources, JSONL sink, system clock). Returns exit code 0 (OK, including an escalated case), 2 (permanent failure) or 3 (transient failure). |
+| `main(argv, llm_factory, out, clock, new_trace_id, sleeper, default_model)` | Parses `uw run [--step {intake,enrichment,all}] [--show-trace] [--trace-dir DIR] [--inject-fault STEP=N] [--routing {all-opus,all-haiku,mixed}] [--model STEP=MODEL] <file>`, `uw report [DIR]` and `uw compare DIR DIR [DIR ...]`. Since M9, `llm_factory(model)` builds a client for one model ID, and `main` wraps one per distinct model in the router; `default_model()` gives the model for steps the routing does not set. The default step is `all`. Wires the real adapters (Anthropic, mock sources, JSONL sink, system clock). Returns exit code 0 (OK, including an escalated case), 2 (permanent failure) or 3 (transient failure). |
 | `load_application(path)` | Reads an application JSON file into a `RawApplication`. |
 | `run_intake(application, llm, out)` | Runs intake, then prints the profile (ID masked), tokens and cost. |
 | `run_report(traces_dir, out)` | `uw report [DIR]`: prints the cost and latency report for every trace in the folder (default `traces/`). |
 | `run_traced_case(application, deps, tracer, out, show_trace)` | Runs the full pipeline and prints the case result (decision and rationale). |
 | `run_traced_enrichment(...)` | The same for intake then enrichment only. |
 | `_run_and_report(work, label, tracer, out, show_trace)` | Shared by both: runs the work, prints its summary, or why the run stopped with the right exit code, then the trace table if asked (on failure too). |
-| `build_llm()` | Real wiring: loads `.env`, creates the Anthropic client, reads `UNDERWRITING_MODEL` and `UNDERWRITING_EFFORT`. |
+| `run_compare(traces_dirs, out)` | `uw compare DIR DIR [DIR ...]`: one configuration per folder, named after the folder; the first is the baseline (M9). An empty folder exits 2. |
+| `build_llm(model)` | Real wiring: loads `.env`, creates the Anthropic client for one model, reads `UNDERWRITING_EFFORT`. |
+| `configured_default_model()` | Loads `.env` and reads `UNDERWRITING_MODEL` (default `claude-opus-5-5`). |
 
 ### `tests/`
 
 | Path | Contents |
 |---|---|
-| `fakes.py` | `ScriptedLLM` returns scripted replies or raises scripted errors, and records every request. `ExplodingPropertyData` fails a test if it is called. `FakeClock` makes every span last exactly `tick_ms` (250 ms by default). `InMemoryTraceSink` collects events in a list. `RecordingSleeper` records waits instead of sleeping. `ForbiddenStepLLM` fails a test if a given step calls the model. |
+| `fakes.py` | `ScriptedLLM` returns scripted replies or raises scripted errors, and records every request (its reported `model` is configurable since M9). `ReplyByStepLLM` answers each request with the reply for its step, so one fake serves any routing plan. `ExplodingLLM` fails a test if a request reaches it. `ExplodingPropertyData` fails a test if it is called. `FakeClock` makes every span last exactly `tick_ms` (250 ms by default). `InMemoryTraceSink` collects events in a list. `RecordingSleeper` records waits instead of sleeping. `ForbiddenStepLLM` fails a test if a given step calls the model. |
 | `samples.py` | Known messages for APP-001 (raw application, profile, records, enriched case, assessment) and scripted model replies, shared by the tests. |
 | `test_style_guard.py` | Enforces one assertion per test, no branching in tests, `ids=` on every parametrize, and the core import rule. |
 | `unit/` | Fast tests, no network, run in CI. Arrange, Act, Assert with one assertion each. |
-| `integration/` | Agents wired through the real orchestrator and tracer, with only the model scripted. `test_intake_to_enrichment.py` (M3) and `test_full_pipeline.py` (M4): order of the four spans, each handoff, the schema test over every emitted event, and the context-bleed tests. `test_retry_and_escalation.py` (M7): recovery after two faults, escalation after three (recommendation never called, no risk score), and a permanent error escalating after one attempt. |
+| `integration/` | Agents wired through the real orchestrator and tracer, with only the model scripted. `test_intake_to_enrichment.py` (M3) and `test_full_pipeline.py` (M4): order of the four spans, each handoff, the schema test over every emitted event, and the context-bleed tests. `test_retry_and_escalation.py` (M7): recovery after two faults, escalation after three (recommendation never called, no risk score), and a permanent error escalating after one attempt. `test_model_routing.py` (M9): mixed routing traces Haiku, Haiku, Opus, Opus, prices each span on its own model, and still recovers from an injected fault. |
 | `eval/` | Slow, paid twins that run the real model. They are deselected by default and skipped without an API key. Run them with `pytest -m slow -rs tests/eval`. |
 
 ---
@@ -276,11 +292,27 @@ uw report traces                                                                
 uw run --show-trace --trace-dir /tmp/uw --inject-fault risk_scoring=2 data/applications/app_001_low_risk.json   # recovers
 uw run --show-trace --trace-dir /tmp/uw --inject-fault risk_scoring=3 data/applications/app_001_low_risk.json   # escalates
 ruff format --check . && ruff check . && mypy --strict src tests
+
+# M9 (optional): per-agent model routing, one trace folder per configuration
+uw run --routing all-opus  --trace-dir traces/routing/all-opus  data/applications/app_001_low_risk.json
+uw run --routing mixed     --trace-dir traces/routing/mixed     data/applications/app_001_low_risk.json
+uw run --routing all-haiku --trace-dir traces/routing/all-haiku data/applications/app_001_low_risk.json
+uw compare traces/routing/all-opus traces/routing/mixed traces/routing/all-haiku
 ```
 
 ---
 
 ## 7. Changelog
+
+### M9 (optional extra): per-agent model routing
+
+- Not part of the Week 8 rubric; added after the submission tag, on its own branch.
+- New `--routing {all-opus,all-haiku,mixed}` and repeatable `--model STEP=MODEL` on `uw run`. The model choice is configuration: no agent, prompt or orchestrator code changed.
+- New `adapters/model_router.py` (`ModelRoutingLLM`, `routed_llm`), `model_routing.py` (presets and `resolve_routing`) and `steps.py` (`STEPS` and `step_of`, moved out of `fault_injection.py`).
+- New `uw compare` and `reporting/routing_comparison.py`: cost per case, saving against the baseline, mean and p95 latency, the real-time check, monthly cost, model per agent, and decision agreement with the baseline. Agreement is reported as consistency, not accuracy, because there are only three applications and no labelled ground truth.
+- `pricing.is_priced`, so a typo in a model ID fails before any paid call.
+- `docs/model-routing.md`: the design, the commands and the measured results. Real runs (traces in `traces/routing/`): mixed routing costs $0.0158 per case against $0.0303 for all-Opus (48% less) and is 1.9 s faster on average; all-Haiku costs $0.0007. All three configurations reached the same decision on all three applications. Recommendation: mixed routing, through the Batches API.
+- 572 tests (98 more than M8), still 100% coverage, no paid calls in CI.
 
 ### M8: final CI run and submission
 

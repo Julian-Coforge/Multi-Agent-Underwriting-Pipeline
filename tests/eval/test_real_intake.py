@@ -11,7 +11,7 @@ import pytest
 from dotenv import load_dotenv
 
 from underwriting.agents.intake import intake_agent
-from underwriting.cli import build_llm, load_application
+from underwriting.cli import build_llm, configured_default_model, load_application
 from underwriting.domain.models import ApplicantProfile
 
 APPLICATION_FILE = Path(__file__).resolve().parents[2] / "data/applications/app_001_low_risk.json"
@@ -28,7 +28,7 @@ pytestmark = [
 @pytest.fixture(scope="module")
 def profile() -> ApplicantProfile:
     # One paid call shared by every assertion below.
-    return intake_agent(load_application(APPLICATION_FILE), build_llm())
+    return intake_agent(load_application(APPLICATION_FILE), build_llm(configured_default_model()))
 
 
 def test_real_intake_agent_extracts_applicant_name(profile: ApplicantProfile) -> None:

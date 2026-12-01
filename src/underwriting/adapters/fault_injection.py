@@ -4,19 +4,14 @@
 chosen step fail with a simulated timeout, before any request is sent (so a failed
 attempt costs nothing). With N below the retry limit the step recovers; with N at
 or above it the step escalates. The step is read from the request's prompt
-version (``risk_scoring_v1`` is step ``risk_scoring``), so agents are untouched.
+version (see ``underwriting.steps``), so agents are untouched.
 """
 
 from collections.abc import Mapping
 
 from underwriting.domain.errors import TransientError
 from underwriting.ports import LLMClient, LLMRequest, LLMResponse
-
-STEPS = ("intake", "enrichment", "risk_scoring", "recommendation")
-
-
-def step_of(request: LLMRequest) -> str:
-    return request.prompt_version.rsplit("_v", 1)[0]
+from underwriting.steps import STEPS, step_of
 
 
 class FaultInjectingLLM:
