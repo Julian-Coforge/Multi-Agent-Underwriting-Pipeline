@@ -56,11 +56,20 @@ The plan wrote the decision rule before any run:
 - **Real-time**, with an applicant waiting on a web form, is acceptable only if p95 total latency is 5 s or less.
 - **Overnight batch** is acceptable if the monthly cost at 10,000 cases fits the budget.
 
+The lab brief gives no thresholds, so these are our own assumptions, set in the plan before building. 5 s is a common limit for how long a person will wait after pressing submit. The $500 monthly budget is $0.05 per case at 10,000 cases, an assumed volume; it keeps model cost a small fraction of what manual handling of a case costs.
+
 Measured, **p95 is 11.6 s, more than twice the real-time limit, so the pipeline is not suitable for real time.** The monthly cost of $309 is within the $500 budget (and $154 through the Batches API), **so it is suitable for batch.**
 
 The reason is structural. The four calls must run in sequence, because each agent needs the previous agent's output. The 10.8 s is four round trips of about 2.7 s each, and none of them can overlap. (The plan suggested running enrichment and risk scoring in parallel. That is not possible, because risk scoring reads enrichment's output.)
 
-**Recommendation:** run underwriting as an asynchronous batch job through the Message Batches API. That halves the cost to about $0.015 per case, and a decision within hours is normal for underwriting. The applicant gets an instant "application received" response, which needs no model call. Cases referred to a human wait for an underwriter in any case, so faster model calls would not speed them up.
+**Recommendation:** run underwriting as an asynchronous batch job. The applicant gets an instant "application received" response, which needs no model call. Cases referred to a human wait for an underwriter in any case, so faster model calls would not speed them up.
+
+Two ways to run the batch, with different turnaround:
+
+1. **Standard API, overnight.** Run the current pipeline case by case (or several cases in parallel) on a schedule. The measured 10.8 s per case is about 30 hours of calls for 10,000 cases if run one at a time, so a nightly run needs about 10 cases in parallel. Cost stays at about $0.031 per case. The code works this way today.
+2. **Message Batches API, half price.** The four steps depend on each other, so a case cannot go in one batch. Instead, batch one stage across all of the day's cases: submit every intake request, wait for the batch, then submit every enrichment request, and so on. That is four batches in a row. Anthropic says most batches finish within an hour, but a batch can take up to 24 hours, so the worst case is four days, not hours. The cost falls to about $0.015 per case. This needs a different orchestrator: the current one calls the model synchronously and retries in-process, which does not fit batch semantics. A failed request in a batch would be resubmitted in the next stage's batch, and the retry and escalation rules would apply per stage.
+
+For a normal underwriting turnaround (a decision the next working day), option 1 is the safer fit. Option 2 suits a back-office queue where several days is acceptable.
 
 ## If real time were required
 
@@ -72,6 +81,7 @@ These are options, none of them measured here. Each would need an eval before ad
 
 ## Caveats
 
-- Three cases is a small sample. The figures show the order of magnitude, not a production SLA. M7's failure runs will add retry cost: each retry is a full extra call, about $0.008.
+- Three cases is a small sample. The figures show the order of magnitude, not a production SLA.
+- Retries add cost and time. A retry after a bad answer is a full extra call, about $0.008. A retry after a timeout costs time instead: each model request has a 60 s client timeout (`--request-timeout`, much shorter than the SDK default), so a step that keeps timing out escalates after at most 3 × 60 s plus 1.5 s of backoff, just over 3 minutes. The backoff waits are traced as their own events, so they count in the per-case latency. Cost under timeouts is a lower bound: a timed-out attempt is recorded as 0 tokens, but with a real 60 s timeout the server may already have processed, and billed, the request.
 - Latency was measured from a laptop over the public internet and includes network time.
-- The Haiku figures re-price Opus token counts. They are a cost comparison, not a measured Haiku run.
+- The Haiku figures re-price Opus token counts. They are a cost comparison, not a measured Haiku run. A measured comparison is in [model-routing.md](model-routing.md).

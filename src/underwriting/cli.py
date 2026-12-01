@@ -10,6 +10,7 @@ Usage:
     uw run --routing mixed --trace-dir traces/routing/mixed <file>   (Haiku intake/enrichment)
     uw run --model intake=claude-haiku-5-5 <file>                    (override one agent's model)
     uw compare traces/routing/all-opus traces/routing/mixed          (first folder is the baseline)
+    uw run --show-trace --request-timeout 0.001 <file>               (a real SDK timeout, escalates)
 """
 
 import argparse
@@ -159,15 +160,22 @@ def configured_default_model() -> str:  # pragma: no cover - reads the real .env
     return os.environ.get("UNDERWRITING_MODEL", DEFAULT_MODEL)
 
 
-def build_llm(model: str) -> LLMClient:  # pragma: no cover - real network wiring, eval tests
-    """One Claude client for one model. Routing calls this once per distinct model."""
+def build_llm(
+    model: str, timeout_seconds: float = REQUEST_TIMEOUT_SECONDS
+) -> LLMClient:  # pragma: no cover - real network wiring, exercised by eval tests
+    """One Claude client for one model. Routing calls this once per distinct model.
+
+    ``timeout_seconds`` bounds each request; the SDK's own default is far longer. With
+    3 attempts and 0.5 s + 1.0 s of backoff, a step that keeps timing out escalates
+    after at most 3 x timeout + 1.5 s (3 min 1.5 s at the default 60 s).
+    """
     import anthropic
     from dotenv import load_dotenv
 
     from underwriting.adapters.anthropic_llm import AnthropicLLM, Effort
 
     load_dotenv()
-    client = anthropic.Anthropic(max_retries=0, timeout=REQUEST_TIMEOUT_SECONDS)
+    client = anthropic.Anthropic(max_retries=0, timeout=timeout_seconds)
     effort = cast(Effort, os.environ.get("UNDERWRITING_EFFORT", DEFAULT_EFFORT))
     return AnthropicLLM(client, model=model, effort=effort)
 
@@ -184,6 +192,16 @@ def _step_model(value: str) -> tuple[str, str]:
     if not separator or step not in STEPS or not model:
         raise argparse.ArgumentTypeError(f"expected STEP=MODEL with STEP in {STEPS}, got {value!r}")
     return step, model
+
+
+def _positive_seconds(value: str) -> float:
+    try:
+        seconds = float(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"expected seconds, got {value!r}") from None
+    if seconds <= 0:
+        raise argparse.ArgumentTypeError(f"timeout must be positive, got {value!r}")
+    return seconds
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -230,6 +248,16 @@ def _parser() -> argparse.ArgumentParser:
         type=_step_model,
         help="use MODEL for one agent, applied after --routing; repeatable",
     )
+    run.add_argument(
+        "--request-timeout",
+        type=_positive_seconds,
+        default=REQUEST_TIMEOUT_SECONDS,
+        metavar="SECONDS",
+        help=(
+            f"client timeout per model request (default {REQUEST_TIMEOUT_SECONDS:.0f}); a tiny "
+            "value such as 0.001 makes the real SDK time out, to show retry then escalate"
+        ),
+    )
     report = commands.add_parser("report", help="cost and latency analysis from trace files")
     report.add_argument(
         "traces_dir", type=Path, nargs="?", default=DEFAULT_TRACE_DIR, help="folder of JSONL traces"
@@ -271,14 +299,14 @@ def run_report(traces_dir: Path, out: TextIO) -> int:
 
 def main(
     argv: Sequence[str] | None = None,
-    llm_factory: Callable[[str], LLMClient] = build_llm,
+    llm_factory: Callable[[str, float], LLMClient] = build_llm,
     out: TextIO = sys.stdout,
     clock: Clock | None = None,
     new_trace_id: Callable[[], str] = lambda: str(uuid.uuid4()),
     sleeper: Sleeper | None = None,
     default_model: Callable[[], str] = configured_default_model,
 ) -> int:
-    """Entry point. ``llm_factory`` builds a client for a model ID; tests pass a fake."""
+    """Entry point. ``llm_factory(model, timeout)`` builds a client; tests pass a fake."""
     parser = _parser()
     args = parser.parse_args(argv)
     if args.command == "report":
@@ -293,7 +321,7 @@ def main(
         parser.error(str(error))
     application = load_application(args.application)
     print(f"models  {describe_routing(plan)}", file=out)
-    llm = routed_llm(plan, llm_factory)
+    llm = routed_llm(plan, lambda model: llm_factory(model, args.request_timeout))
     if args.step == "intake":
         return run_intake(application, llm, out)
 

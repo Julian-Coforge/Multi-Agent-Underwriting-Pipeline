@@ -3,12 +3,19 @@
 from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
 
-from underwriting.domain.models import PropertyReport
+from underwriting.adapters.mock_sources import InMemoryCreditBureau
+from underwriting.domain.errors import TransientError
+from underwriting.domain.models import CreditReport, PropertyReport
 from underwriting.observability.trace_event import TraceEvent
 from underwriting.ports import LLMClient, LLMRequest, LLMResponse
 from underwriting.steps import step_of
 
 FAKE_MODEL = "claude-opus-5-5"
+
+
+class UnexpectedCallError(BaseException):
+    """Raised by exploding fakes. A ``BaseException``, not an ``Exception``, so the
+    pipeline's escalate-anything safety net cannot swallow it: the test fails."""
 
 
 class ScriptedLLM:
@@ -68,14 +75,14 @@ class ExplodingLLM:
     """Fails the test if called. Proves a request was routed elsewhere."""
 
     def complete(self, request: LLMRequest) -> LLMResponse:
-        raise AssertionError(f"this model must not be called ({request.prompt_version})")
+        raise UnexpectedCallError(f"this model must not be called ({request.prompt_version})")
 
 
 class ExplodingPropertyData:
     """Fails the test if called. Proves a lookup is skipped (``# raises if`` tests)."""
 
     def property_report(self, postcode: str) -> PropertyReport | None:
-        raise AssertionError(f"property data must not be called (postcode {postcode!r})")
+        raise UnexpectedCallError(f"property data must not be called (postcode {postcode!r})")
 
 
 class FakeClock:
@@ -128,5 +135,28 @@ class ForbiddenStepLLM:
 
     def complete(self, request: LLMRequest) -> LLMResponse:
         if request.prompt_version.startswith(self._forbidden):
-            raise AssertionError(f"{self._forbidden} must not be called")
+            raise UnexpectedCallError(f"{self._forbidden} must not be called")
         return self._inner.complete(request)
+
+
+class FlakyCreditBureau:
+    """A credit bureau whose first ``failures`` lookups time out, then answers normally."""
+
+    def __init__(self, failures: int) -> None:
+        self._remaining = failures
+        self._inner = InMemoryCreditBureau()
+        self.calls = 0
+
+    def credit_report(self, national_id: str) -> CreditReport:
+        self.calls += 1
+        if self._remaining > 0:
+            self._remaining -= 1
+            raise TransientError("credit bureau timed out")
+        return self._inner.credit_report(national_id)
+
+
+class BrokenLLM:
+    """Raises an exception the pipeline does not classify, like a bug would."""
+
+    def complete(self, request: LLMRequest) -> LLMResponse:
+        raise KeyError("unexpected_field")

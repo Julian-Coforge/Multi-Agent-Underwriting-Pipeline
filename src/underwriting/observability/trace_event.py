@@ -1,6 +1,6 @@
 """The trace event schema: one event per agent attempt (plan: tracing and logging).
 
-The rubric requires agent, input, output, duration and tokens on every step. They
+The lab requires agent, input, output, duration and tokens on every step. They
 are required fields here, so an event missing one cannot be built at all. A failed
 attempt still carries ``output=None`` and explicit token counts (zero when the
 model was never reached), never an omitted field.
@@ -20,6 +20,7 @@ class TraceStatus(StrEnum):
     RETRY = "retry"  # this attempt failed transiently and another attempt follows
     FAILED = "failed"  # this attempt failed and no attempt follows
     ESCALATED = "escalated"  # the orchestrator gave the case to a human
+    BACKOFF = "backoff"  # the orchestrator waited before the next attempt (no model call)
 
 
 class TokenUsage(BaseModel):

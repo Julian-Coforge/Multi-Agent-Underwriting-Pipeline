@@ -25,7 +25,7 @@ from underwriting.observability.tracer import Tracer
 from underwriting.pipeline.orchestrator import PipelineDeps, run_case
 
 AGENTS_IN_ORDER = ["intake_agent", "enrichment_agent", "risk_scoring_agent", "recommendation_agent"]
-RUBRIC_FIELDS = ("agent", "input", "output", "duration_ms", "tokens")
+REQUIRED_FIELDS = ("agent", "input", "output", "duration_ms", "tokens")
 POLICY_BREAKING_DENIAL = '{"decision": "deny", "rationale": "No reason."}'
 
 
@@ -99,6 +99,15 @@ def test_each_span_input_names_the_previous_agent(span: int, source: str) -> Non
     assert TRACER.events[span].input["source"] == source
 
 
+def test_recommendation_input_shows_the_enriched_case_it_received() -> None:
+    # The recommendation agent receives the assessment and the enriched case.
+    assert TRACER.events[3].input["enriched_case"]["source"] == "enrichment_agent"
+
+
+def test_recommendation_input_shows_conflicts_from_enrichment() -> None:
+    assert "conflicts_with_declared" in TRACER.events[3].input["enriched_case"]
+
+
 def test_risk_score_reaches_recommendation_input() -> None:
     assert TRACER.events[3].input["risk_score"] == 0.15
 
@@ -112,8 +121,8 @@ def test_trace_contains_no_unmasked_national_id() -> None:
     ALL_EVENTS,
     ids=[f"{e.agent}-{e.status.value}-{i}" for i, e in enumerate(ALL_EVENTS)],
 )
-def test_every_trace_event_has_all_rubric_fields(event: TraceEvent) -> None:
-    assert set(RUBRIC_FIELDS) <= event.model_dump().keys()
+def test_every_trace_event_has_all_required_fields(event: TraceEvent) -> None:
+    assert set(REQUIRED_FIELDS) <= event.model_dump().keys()
 
 
 # ---------- a recommendation that keeps breaking policy is escalated ----------

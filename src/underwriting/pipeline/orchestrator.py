@@ -48,6 +48,21 @@ class PipelineDeps:
     retry_policy: RetryPolicy = field(default_factory=RetryPolicy)
 
 
+class _TracedSleeper:
+    """Records each backoff wait in the trace before sleeping, so latency includes it."""
+
+    def __init__(self, inner: Sleeper, tracer: Tracer, step: str) -> None:
+        self._inner = inner
+        self._tracer = tracer
+        self._step = step
+        self._waits = 0
+
+    def sleep(self, seconds: float) -> None:
+        self._waits += 1
+        self._tracer.record_backoff(self._step, self._waits, seconds)
+        self._inner.sleep(seconds)
+
+
 def _traced_step[T](
     *,
     step: str,
@@ -71,7 +86,7 @@ def _traced_step[T](
         ),
         step,
         deps.retry_policy,
-        deps.sleeper,
+        _TracedSleeper(deps.sleeper, tracer, step),
     )
 
 
@@ -118,7 +133,12 @@ def run_recommendation(
         deps=deps,
         tracer=tracer,
         run=lambda llm: recommendation_agent(assessment, case, llm),
-        input_summary={"source": "risk_scoring_agent", **summarise_assessment(assessment)},
+        # The agent receives both messages, so the trace input shows both.
+        input_summary={
+            "source": "risk_scoring_agent",
+            **summarise_assessment(assessment),
+            "enriched_case": {"source": "enrichment_agent", **summarise_enriched_case(case)},
+        },
         summarise=summarise_recommendation,
     )
 
@@ -140,7 +160,7 @@ def run_case(application: RawApplication, deps: PipelineDeps, tracer: Tracer) ->
 
     If any step escalates, the case is referred to a human at once: the later
     agents are never called, so no risk score or decision is invented for a step
-    that failed (rubric: no silent wrong answer). The escalation is traced.
+    that failed (no silent wrong answer). The escalation is traced.
     """
     try:
         case = run_intake_and_enrichment(application, deps, tracer)

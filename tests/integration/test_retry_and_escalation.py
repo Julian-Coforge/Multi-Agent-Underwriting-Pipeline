@@ -72,15 +72,28 @@ def test_recovered_case_has_no_escalation() -> None:
 def test_recovered_step_traces_two_retries_then_success() -> None:
     assert RECOVERED.statuses("risk_scoring") == [
         TraceStatus.RETRY,
+        TraceStatus.BACKOFF,
         TraceStatus.RETRY,
+        TraceStatus.BACKOFF,
         TraceStatus.OK,
     ]
 
 
 def test_recovered_step_traces_attempt_numbers() -> None:
-    attempts = [event.attempt for event in RECOVERED.tracer.events if event.step == "risk_scoring"]
+    attempts = [e.attempt for e in RECOVERED.tracer.events if e.agent == "risk_scoring_agent"]
 
     assert attempts == [1, 2, 3]
+
+
+def test_recovery_traces_each_backoff_wait_in_milliseconds() -> None:
+    waits = [e.duration_ms for e in RECOVERED.tracer.events if e.status is TraceStatus.BACKOFF]
+
+    assert waits == [500.0, 1000.0]
+
+
+def test_recovered_case_latency_includes_backoff() -> None:
+    # FakeClock: each of 6 model attempts lasts 250 ms; the backoff adds 1500 ms.
+    assert sum(e.duration_ms for e in RECOVERED.tracer.events) == 6 * 250.0 + 1500.0
 
 
 def test_recovery_backs_off_between_attempts() -> None:
@@ -111,7 +124,14 @@ def test_escalated_case_never_calls_recommendation() -> None:
 
 
 def test_escalated_step_traces_retry_retry_failed() -> None:
-    expected = [TraceStatus.RETRY, TraceStatus.RETRY, TraceStatus.FAILED, TraceStatus.ESCALATED]
+    expected = [
+        TraceStatus.RETRY,
+        TraceStatus.BACKOFF,
+        TraceStatus.RETRY,
+        TraceStatus.BACKOFF,
+        TraceStatus.FAILED,
+        TraceStatus.ESCALATED,
+    ]
 
     assert ESCALATED.statuses("risk_scoring") == expected
 

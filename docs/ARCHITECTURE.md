@@ -164,7 +164,7 @@ PermanentError on any attempt: status "failed", escalate at once (no retry, no w
 | File | Contents |
 |---|---|
 | `models.py` | Every handoff message, as frozen Pydantic models with `extra="forbid"`. `RawApplication`, `DeclaredClaim`, `ApplicantProfile`, `CreditReport`, `ClaimRecord`, `PropertyReport`, `EnrichedCase`, `RiskAssessment`, `Recommendation`, `Escalation`, `CaseResult`. Enums `CoverageType` (home, auto, life) and `Decision` (approve, deny, refer_to_human). `CaseResult` enforces "exactly one of recommendation or escalation", and "an escalated case is always referred". |
-| `errors.py` | `UnderwritingError`, `TransientError`, `PermanentError` (see section 3). |
+| `errors.py` | `UnderwritingError`, `TransientError`, `PermanentError` (see section 3), and `PolicyViolationError`, a `TransientError` for a decision that breaks the policy bands. |
 | `policy.py` | `allowed_decisions(risk_score)` returns the decisions the policy allows. Below `APPROVE_BELOW` (0.4): approve or refer. From 0.4 to `DENY_ABOVE` (0.7): refer only. Above 0.7: deny or refer. Referral is always allowed. |
 
 ### `src/underwriting/steps.py` and `src/underwriting/model_routing.py` (M9)
@@ -260,7 +260,7 @@ There is one file per agent: `intake.py`, `enrichment.py`, `risk_scoring.py`, `r
 
 | Path | Contents |
 |---|---|
-| `fakes.py` | `ScriptedLLM` returns scripted replies or raises scripted errors, and records every request (its reported `model` is configurable since M9). `ReplyByStepLLM` answers each request with the reply for its step, so one fake serves any routing plan. `ExplodingLLM` fails a test if a request reaches it. `ExplodingPropertyData` fails a test if it is called. `FakeClock` makes every span last exactly `tick_ms` (250 ms by default). `InMemoryTraceSink` collects events in a list. `RecordingSleeper` records waits instead of sleeping. `ForbiddenStepLLM` fails a test if a given step calls the model. |
+| `fakes.py` | `FlakyCreditBureau` times out a set number of times, then answers. `BrokenLLM` raises an unclassified exception. `UnexpectedCallError` is what exploding fakes raise. `ScriptedLLM` returns scripted replies or raises scripted errors, and records every request (its reported `model` is configurable since M9). `ReplyByStepLLM` answers each request with the reply for its step, so one fake serves any routing plan. `ExplodingLLM` fails a test if a request reaches it. `ExplodingPropertyData` fails a test if it is called. `FakeClock` makes every span last exactly `tick_ms` (250 ms by default). `InMemoryTraceSink` collects events in a list. `RecordingSleeper` records waits instead of sleeping. `ForbiddenStepLLM` fails a test if a given step calls the model. |
 | `samples.py` | Known messages for APP-001 (raw application, profile, records, enriched case, assessment) and scripted model replies, shared by the tests. |
 | `test_style_guard.py` | Enforces one assertion per test, no branching in tests, `ids=` on every parametrize, and the core import rule. |
 | `unit/` | Fast tests, no network, run in CI. Arrange, Act, Assert with one assertion each. |
@@ -277,7 +277,7 @@ There is one file per agent: `intake.py`, `enrichment.py`, `risk_scoring.py`, `r
 | `app_002_high_risk.json` | APP-002, ID ending 4321 | Credit band E with 2 defaults, 3 large claims (2 flood) that the applicant did **not** declare, 1955 timber house in a flood zone | deny |
 | `app_003_borderline.json` | APP-003, ID ending 3456 | Credit band C, one $18,500 kitchen-fire claim that the applicant **did** declare, 1978 masonry house | refer_to_human |
 
-The records come from `adapters/mock_sources.py`. Each real run appends one trace to `traces/<application_id>.jsonl`. The committed traces are the evidence for rubric line 5.
+The records come from `adapters/mock_sources.py`. Each real run appends one trace to `<trace-dir>/<application_id>.jsonl` (default `traces/`). `traces/APP-00N.jsonl` are the M5 runs that the cost report in `cost-latency.md` is computed from. `traces/final/` holds the same three applications run on the final code, which the report shows as the three headline traces.
 
 ## 6. How to run
 
@@ -289,6 +289,7 @@ uw run --step intake data/applications/app_001_low_risk.json
 uw run --step enrichment --show-trace data/applications/app_001_low_risk.json   # first two agents
 uw run --show-trace data/applications/app_001_low_risk.json                     # full pipeline
 uw report traces                                                                 # cost and latency
+uw run --show-trace --trace-dir traces/final data/applications/app_00N_*.json     # final headline traces (one file per run)
 uw run --show-trace --trace-dir /tmp/uw --inject-fault risk_scoring=2 data/applications/app_001_low_risk.json   # recovers
 uw run --show-trace --trace-dir /tmp/uw --inject-fault risk_scoring=3 data/applications/app_001_low_risk.json   # escalates
 ruff format --check . && ruff check . && mypy --strict src tests
@@ -303,6 +304,30 @@ uw compare traces/routing/all-opus traces/routing/mixed traces/routing/all-haiku
 ---
 
 ## 7. Changelog
+
+### M10: review fixes
+
+Changes from a review of the submitted report.
+
+- **Intake identity from the form.** `reconcile_with_form` in `agents/intake.py` takes `national_id` and `coverage_type` from `form_fields` when present, and raises `TransientError` if the model read them differently. The national ID keys the credit and claims lookups, so a misread digit would have scored the wrong person.
+- **Every SDK error is classified.** `classify_sdk_error` in `adapters/anthropic_llm.py` maps any `anthropic.AnthropicError` by type, then HTTP status: connection errors, timeouts, 408, 409, 429 and 5xx are transient; spend limits, 501 and everything else are permanent. Before, a 408 was permanent and an `APIResponseValidationError` escaped unclassified. `EXPECTED_SDK_ERRORS` in the adapter tests lists every error class the SDK exports, with the status the SDK raises it for and the category we expect; a class missing from the table fails the build, so an SDK upgrade cannot add an error nobody has classified. Another test sends real SDK requests through an HTTP mock transport for each status code and for a read timeout.
+- **SDK pinned.** `anthropic==2.16.0` in `pyproject.toml`, so a new SDK release cannot change the test count or the build without a reviewed change.
+- **Safety net.** `call_with_retry` escalates any unclassified exception as a `PermanentError`, so `run_case` never raises for a step failure. Exploding test fakes raise `UnexpectedCallError` (a `BaseException`) so the net cannot hide a test failure.
+- **Real timeouts on demand.** `uw run --request-timeout SECONDS` sets the client timeout (default 60 s). `--request-timeout 0.001` makes the real SDK time out, so retry then escalate can be shown without the fault injector.
+- **Data-source failures.** `tests/integration/test_failure_sources.py`: a credit bureau timing out mid-enrichment is retried (and the failed attempt costs no tokens); three timeouts escalate enrichment. It also covers the real SDK timeout and an unclassified exception end to end.
+- **Policy breaches are named.** The guard raises `PolicyViolationError` (a `TransientError`), so an escalation says it was a policy breach. Agent tests now pin the band edges (0.4, 0.4000001, 0.3999999, 0.7, 0.6999999, 0.7000001) and a denial in the refer band. The guard's limit is documented in `domain/policy.py`: it checks the decision against the score, not the score itself.
+- **Backoff is traced.** Each wait between attempts is a `backoff` event by the orchestrator (`Tracer.record_backoff`), so trace totals and the cost report's case latency include it.
+- **Recommendation trace input** now includes the enriched case it received, alongside the assessment.
+- **Evals check correctness.** The enrichment eval checks that all three undeclared claims (2019, 2021, 2023) are found and that a declared claim is not a conflict. A borderline applicant (APP-003) must score in the refer band and be referred. Intake evals also check date of birth, postcode and national ID.
+- **CI** runs on Python 3.12 and 3.14.
+- **Final traces.** `traces/final/` re-runs APP-001 to APP-003 on the final code (enriched case in the recommendation input, backoff events).
+- **Docs.** `cost-latency.md`: where the thresholds come from, the worst-case timeout cost, and how batching would really work (one batch per stage, up to four days worst case). `model-routing.md`: enrichment does affect decisions, and mixed routing is a candidate pending a labelled evaluation.
+
+**Known limits** (documented, not fixed):
+
+- **Cost under timeouts is a lower bound.** A timed-out attempt is recorded with 0 tokens and $0, because no response arrives. With a short timeout (the 0.001 s demo) the request never reaches the model, so that is exact. With the real 60 s timeout the server may have processed, and billed, the request before the client gave up.
+- **Date of birth is trusted from the model.** National ID and coverage are checked against the form, but date of birth is not checked against the submitted text, and the eval checks it for one applicant only. It does not key any lookup or feed the risk score, so the risk is low.
+- **Each eval runs once.** The model is not deterministic, so a single pass shows the behaviour on that run, not a pass rate. Running each case several times and reporting the pass rate would be the next step.
 
 ### M9 (optional extra): per-agent model routing
 

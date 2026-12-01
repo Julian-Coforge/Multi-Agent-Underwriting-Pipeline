@@ -16,11 +16,37 @@ from underwriting.ports import LLMRequest, LLMResponse
 Effort = Literal["low", "medium", "high", "xhigh", "max"]
 
 # Retryable by our own policy (M7): the request may succeed on another attempt.
+# Classified by type first, then by HTTP status. Every SDK error class must have an
+# expected category in the adapter tests, so a new class fails the build until classified.
 _TRANSIENT_ERRORS: tuple[type[Exception], ...] = (
-    anthropic.APIConnectionError,  # includes APITimeoutError
-    anthropic.RateLimitError,
-    anthropic.InternalServerError,  # 5xx, includes overloaded
+    anthropic.APIConnectionError,  # includes APITimeoutError (a client-side timeout)
+    anthropic.RetryableError,
 )
+_TRANSIENT_STATUSES = frozenset({408, 409, 429})  # request timeout, conflict, rate limit
+# A spend limit is reported as a 429 but does not clear within our backoff window,
+# and a 501 means the endpoint does not exist, so retrying cannot help.
+_PERMANENT_DESPITE_STATUS: tuple[type[Exception], ...] = (
+    anthropic.EnforcedSpendLimitReachedError,
+    anthropic.ContractSpendLimitReachedError,
+    anthropic.HTTPNotImplementedError,
+)
+
+
+def classify_sdk_error(error: Exception) -> type[TransientError] | type[PermanentError]:
+    """Map any Anthropic SDK exception onto the pipeline's error taxonomy.
+
+    Anything not known to be worth retrying is permanent, so no SDK error can
+    escape the retry policy unclassified and make the orchestrator raise.
+    """
+    if isinstance(error, _PERMANENT_DESPITE_STATUS):
+        return PermanentError
+    if isinstance(error, _TRANSIENT_ERRORS):
+        return TransientError
+    if isinstance(error, anthropic.APIStatusError) and (
+        error.status_code in _TRANSIENT_STATUSES or error.status_code >= 500
+    ):
+        return TransientError
+    return PermanentError
 
 
 class AnthropicLLM:
@@ -48,10 +74,8 @@ class AnthropicLLM:
                 messages=[{"role": "user", "content": request.user}],
                 output_config=output_config,
             )
-        except _TRANSIENT_ERRORS as error:
-            raise TransientError(f"{type(error).__name__}: {error}") from error
-        except anthropic.APIStatusError as error:
-            raise PermanentError(f"{type(error).__name__}: {error}") from error
+        except anthropic.AnthropicError as error:
+            raise classify_sdk_error(error)(f"{type(error).__name__}: {error}") from error
 
         if response.stop_reason == "refusal":
             raise PermanentError("model refused the request")

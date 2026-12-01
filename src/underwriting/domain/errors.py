@@ -16,3 +16,12 @@ class TransientError(UnderwritingError):
 
 class PermanentError(UnderwritingError):
     """Bad request, refusal or an application missing required data: retry cannot help."""
+
+
+class PolicyViolationError(TransientError):
+    """The model's decision breaks the underwriting policy for its risk score.
+
+    Retried like any transient failure (a fresh attempt may comply), but named
+    separately so an escalation tells the human reviewer it was a policy breach,
+    not a timeout.
+    """

@@ -66,7 +66,8 @@ def test_mixed_routing_still_reaches_a_decision() -> None:
 def test_fault_injection_wraps_routed_model_and_still_recovers() -> None:
     events = _events(FaultInjectingLLM(_mixed_llm(), {"intake": 1}))
 
-    assert [(e.step, e.attempt, e.model) for e in events[:2]] == [
-        ("intake", 1, None),
-        ("intake", 2, HAIKU),
+    assert [(e.agent, e.attempt, e.model) for e in events[:3]] == [
+        ("intake_agent", 1, None),
+        ("orchestrator", 1, None),
+        ("intake_agent", 2, HAIKU),
     ]

@@ -118,7 +118,7 @@ class Escalation(_Message):
 class CaseResult(_Message):
     """Final outcome of one case: either a recommendation or an escalation, never both.
 
-    This invariant is what makes "no silent wrong answer" (rubric, failure handling)
+    This invariant is what makes "no silent wrong answer" (failure handling)
     structural: an escalated case cannot carry a decision other than refer.
     """
 

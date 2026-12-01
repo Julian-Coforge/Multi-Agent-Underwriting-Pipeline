@@ -22,7 +22,7 @@ from underwriting.observability.tracer import Tracer
 from underwriting.pipeline.orchestrator import PipelineDeps, run_intake_and_enrichment
 from underwriting.pipeline.retry import StepEscalatedError
 
-RUBRIC_FIELDS = ("agent", "input", "output", "duration_ms", "tokens")
+REQUIRED_FIELDS = ("agent", "input", "output", "duration_ms", "tokens")
 TIMEOUTS = [TransientError("APITimeoutError") for _ in range(3)]
 
 
@@ -91,17 +91,24 @@ def test_trace_contains_no_unmasked_national_id() -> None:
     ALL_EVENTS,
     ids=[f"{e.agent}-{e.status.value}-{i}" for i, e in enumerate(ALL_EVENTS)],
 )
-def test_every_trace_event_has_all_rubric_fields(event: TraceEvent) -> None:
+def test_every_trace_event_has_all_required_fields(event: TraceEvent) -> None:
     dumped: dict[str, Any] = event.model_dump()
 
-    assert set(RUBRIC_FIELDS) <= dumped.keys()
+    assert set(REQUIRED_FIELDS) <= dumped.keys()
 
 
 # ---------- failure ----------
 def test_failing_enrichment_traces_each_attempt() -> None:
     statuses = [event.status for event in FAILED_TRACER.events]
 
-    assert statuses == [TraceStatus.OK, TraceStatus.RETRY, TraceStatus.RETRY, TraceStatus.FAILED]
+    assert statuses == [
+        TraceStatus.OK,
+        TraceStatus.RETRY,
+        TraceStatus.BACKOFF,
+        TraceStatus.RETRY,
+        TraceStatus.BACKOFF,
+        TraceStatus.FAILED,
+    ]
 
 
 def test_failing_enrichment_raises_step_escalated() -> None:

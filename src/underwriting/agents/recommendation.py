@@ -2,7 +2,7 @@
 
 from underwriting.agents._masking import masked_case_json
 from underwriting.agents._output import parse_json_object, validate_output
-from underwriting.domain.errors import TransientError
+from underwriting.domain.errors import PolicyViolationError
 from underwriting.domain.models import EnrichedCase, Recommendation, RiskAssessment
 from underwriting.domain.policy import allowed_decisions
 from underwriting.ports import LLMClient, LLMRequest
@@ -30,7 +30,8 @@ def recommendation_agent(
 
     The policy guard (``domain.policy``) is code, not prompt: a decision the policy
     does not allow for this score (for example approve at 0.9) is rejected as a
-    ``TransientError`` so a retry can produce a compliant one. If retries run out,
+    ``PolicyViolationError`` (a ``TransientError``) so a retry can produce a
+    compliant one. If retries run out,
     the pipeline escalates (M7), so a non-compliant decision is never returned.
     """
     response = llm.complete(build_recommendation_request(assessment, case))
@@ -40,7 +41,7 @@ def recommendation_agent(
     )
     allowed = allowed_decisions(assessment.risk_score)
     if recommendation.decision not in allowed:
-        raise TransientError(
+        raise PolicyViolationError(
             f"{AGENT}: decision {recommendation.decision.value!r} breaks policy for "
             f"risk score {assessment.risk_score}; allowed: {sorted(d.value for d in allowed)}"
         )

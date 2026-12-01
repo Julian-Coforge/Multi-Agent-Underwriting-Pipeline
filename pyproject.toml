@@ -9,7 +9,8 @@ description = "Four-agent insurance underwriting pipeline: intake, enrichment, r
 readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [
-    "anthropic>=2.14,<3",
+    # Pinned: the adapter tests list every SDK error class, so an upgrade is a reviewed change.
+    "anthropic==2.16.0",
     "pydantic>=2.9,<3",
     "python-dotenv>=1.0,<2",
 ]

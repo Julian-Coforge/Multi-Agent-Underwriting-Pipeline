@@ -59,6 +59,51 @@ def test_intake_agent_application_id_comes_from_input_not_model() -> None:
     assert intake_agent(APPLICATION, llm).application_id == "APP-001"
 
 
+# ---------- the form is the source of truth for the ID that keys the lookups ----------
+FORM_APPLICATION = APPLICATION.model_copy(
+    update={"form_fields": {"national_id": "123-45-6789", "coverage_requested": "Home"}}
+)
+
+
+def test_intake_agent_national_id_comes_from_form_not_model() -> None:
+    llm = _llm_returning({**EXTRACTION, "national_id": "123 45 6789"})
+
+    assert intake_agent(FORM_APPLICATION, llm).national_id == "123-45-6789"
+
+
+def test_intake_agent_national_id_differing_from_form_raises_transient_error() -> None:
+    llm = _llm_returning({**EXTRACTION, "national_id": "123-45-6798"})  # two digits transposed
+
+    with pytest.raises(TransientError, match="national_id does not match"):
+        intake_agent(FORM_APPLICATION, llm)
+
+
+def test_intake_agent_coverage_type_comes_from_form() -> None:
+    assert (
+        intake_agent(FORM_APPLICATION, _llm_returning(EXTRACTION)).coverage_type
+        is CoverageType.HOME
+    )
+
+
+def test_intake_agent_coverage_type_differing_from_form_raises_transient_error() -> None:
+    llm = _llm_returning({**EXTRACTION, "coverage_type": "auto"})
+
+    with pytest.raises(TransientError, match="coverage_type does not match"):
+        intake_agent(FORM_APPLICATION, llm)
+
+
+def test_intake_agent_without_form_national_id_keeps_model_value() -> None:
+    application = APPLICATION.model_copy(update={"form_fields": {}})
+
+    assert intake_agent(application, _llm_returning(EXTRACTION)).national_id == "123-45-6789"
+
+
+def test_intake_agent_model_omitting_national_id_uses_form_value() -> None:
+    extraction = {key: value for key, value in EXTRACTION.items() if key != "national_id"}
+
+    assert intake_agent(FORM_APPLICATION, _llm_returning(extraction)).national_id == "123-45-6789"
+
+
 # ---------- what is sent to the model ----------
 def test_intake_agent_sends_application_text_to_llm() -> None:
     llm = _llm_returning(EXTRACTION)
