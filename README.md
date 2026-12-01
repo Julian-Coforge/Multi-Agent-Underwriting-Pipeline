@@ -25,11 +25,12 @@ uw run --step intake data/applications/app_001_low_risk.json
 uw run --step enrichment --show-trace data/applications/app_001_low_risk.json
 uw run --show-trace data/applications/app_001_low_risk.json
 uw report traces
+uw run --show-trace --trace-dir /tmp/uw --inject-fault risk_scoring=3 data/applications/app_001_low_risk.json
 ```
 
 `--step intake` runs the intake agent alone and prints the extracted profile (national ID masked), the token counts and the cost.
 
-Without `--step` (or with `--step all`), the full pipeline runs: intake, enrichment, risk scoring and recommendation, ending with a decision of approve, deny or refer_to_human. `--step enrichment` runs only the first two. Every agent call is traced. `uw report traces` reads the traces and prints cost and latency per agent and per case, with the real-time vs batch verdict explained in [docs/cost-latency.md](docs/cost-latency.md). Each run appends its trace events to `traces/<application_id>.jsonl` (change with `--trace-dir`). `--show-trace` also prints the trace as a table: agent, status, duration, tokens, cost, and the masked input and output of each step.
+Without `--step` (or with `--step all`), the full pipeline runs: intake, enrichment, risk scoring and recommendation, ending with a decision of approve, deny or refer_to_human. `--step enrichment` runs only the first two. Every agent call is traced. `uw report traces` reads the traces and prints cost and latency per agent and per case, with the real-time vs batch verdict explained in [docs/cost-latency.md](docs/cost-latency.md). Each run appends its trace events to `traces/<application_id>.jsonl` (change with `--trace-dir`). A failing step is retried up to 3 times with backoff; if it still fails, the case is referred to a human with the failed step recorded, and no later agent runs. `--inject-fault STEP=N` makes the first N model calls for a step fail, to show this (N=2 recovers, N=3 escalates). `--show-trace` also prints the trace as a table: agent, status, duration, tokens, cost, and the masked input and output of each step.
 
 ## Checks
 

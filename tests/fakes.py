@@ -5,7 +5,7 @@ from datetime import UTC, datetime
 
 from underwriting.domain.models import PropertyReport
 from underwriting.observability.trace_event import TraceEvent
-from underwriting.ports import LLMRequest, LLMResponse
+from underwriting.ports import LLMClient, LLMRequest, LLMResponse
 
 FAKE_MODEL = "claude-opus-5-5"
 
@@ -77,3 +77,26 @@ class InMemoryTraceSink:
 
     def emit(self, event: TraceEvent) -> None:
         self.events.append(event)
+
+
+class RecordingSleeper:
+    """Records requested waits instead of sleeping, so retry tests take no time."""
+
+    def __init__(self) -> None:
+        self.waits: list[float] = []
+
+    def sleep(self, seconds: float) -> None:
+        self.waits.append(seconds)
+
+
+class ForbiddenStepLLM:
+    """Delegates to ``inner`` but fails the test if a forbidden step calls the model."""
+
+    def __init__(self, inner: LLMClient, forbidden_step: str) -> None:
+        self._inner = inner
+        self._forbidden = forbidden_step
+
+    def complete(self, request: LLMRequest) -> LLMResponse:
+        if request.prompt_version.startswith(self._forbidden):
+            raise AssertionError(f"{self._forbidden} must not be called")
+        return self._inner.complete(request)

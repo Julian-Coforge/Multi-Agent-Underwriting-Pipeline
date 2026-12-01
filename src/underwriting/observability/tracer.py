@@ -9,6 +9,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import Any
 
+from underwriting.domain.errors import TransientError
 from underwriting.observability.pricing import call_cost_usd
 from underwriting.observability.trace_event import TokenUsage, TraceEvent, TraceStatus
 from underwriting.observability.usage import UsageRecorder
@@ -54,13 +55,16 @@ class Tracer:
         input_summary: Mapping[str, Any],
         summarise: Callable[[T], dict[str, Any]],
         attempt: int = 1,
+        retry_follows: bool = False,
     ) -> T:
         """Run one agent attempt and emit exactly one event for it, whatever happens.
 
         ``run`` receives a recording wrapper around ``llm`` so the span sees every
         model call the agent makes, including calls whose output later failed
         validation (their tokens were still paid for). An exception is recorded as
-        a ``failed`` event and then re-raised unchanged: tracing never swallows it.
+        a failed event and then re-raised unchanged: tracing never swallows it. Its
+        status is ``retry`` when the caller will try again (``retry_follows``) and the
+        error is transient, otherwise ``failed``.
         """
         span = _OpenSpan(
             step=step,
@@ -74,10 +78,39 @@ class Tracer:
         try:
             result = run(span.recorder)
         except Exception as error:
-            self._close(span, TraceStatus.FAILED, None, f"{type(error).__name__}: {error}")
+            retrying = retry_follows and isinstance(error, TransientError)
+            status = TraceStatus.RETRY if retrying else TraceStatus.FAILED
+            self._close(span, status, None, f"{type(error).__name__}: {error}")
             raise
         self._close(span, TraceStatus.OK, summarise(result), None)
         return result
+
+    def record_escalation(self, step: str, attempts: int, error: str) -> None:
+        """Emit the orchestrator's decision to hand the case to a human.
+
+        It is an event like any other, with every rubric field present: no model
+        call was made, so tokens and cost are zero and there is no model.
+        """
+        event = TraceEvent(
+            trace_id=self._trace_id,
+            case_id=self._case_id,
+            span_id=f"{len(self._events) + 1:02d}",
+            step=step,
+            agent="orchestrator",
+            attempt=attempts,
+            status=TraceStatus.ESCALATED,
+            input={"failed_step": step, "attempts": attempts},
+            output={"decision": "refer_to_human"},
+            duration_ms=0.0,
+            tokens=TokenUsage.of(0, 0),
+            cost_usd=0.0,
+            model=None,
+            prompt_version=None,
+            error=error,
+            timestamp=self._clock.now(),
+        )
+        self._events.append(event)
+        self._sink.emit(event)
 
     def _close(
         self,

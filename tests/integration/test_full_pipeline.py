@@ -1,10 +1,8 @@
 """All four agents through the real orchestrator and tracer; only the model is scripted."""
 
-import contextlib
-
 import pytest
 
-from tests.fakes import FakeClock, InMemoryTraceSink, ScriptedLLM
+from tests.fakes import FakeClock, InMemoryTraceSink, RecordingSleeper, ScriptedLLM
 from tests.samples import (
     ENRICHMENT_REPLY,
     FULL_PIPELINE_SCRIPT,
@@ -21,7 +19,6 @@ from underwriting.adapters.mock_sources import (
     InMemoryCreditBureau,
     InMemoryPropertyData,
 )
-from underwriting.domain.errors import TransientError
 from underwriting.domain.models import CaseResult, Decision, RawApplication
 from underwriting.observability.trace_event import TraceEvent, TraceStatus
 from underwriting.observability.tracer import Tracer
@@ -38,6 +35,7 @@ def _deps(llm: ScriptedLLM) -> PipelineDeps:
         credit_bureau=InMemoryCreditBureau(),
         claims_history=InMemoryClaimsHistory(),
         property_data=InMemoryPropertyData(),
+        sleeper=RecordingSleeper(),
     )
 
 
@@ -45,11 +43,17 @@ def _tracer(application: RawApplication, trace_id: str = "trace-1") -> Tracer:
     return Tracer(InMemoryTraceSink(), FakeClock(), trace_id, application.application_id)
 
 
+POLICY_BREAKING_SCRIPT: list[str | Exception] = [
+    INTAKE_REPLY,
+    ENRICHMENT_REPLY,
+    RISK_REPLY,
+    *[POLICY_BREAKING_DENIAL] * 3,
+]
+
+
 def _failed_run_tracer() -> Tracer:
     tracer = _tracer(RAW_APPLICATION)
-    llm = ScriptedLLM([INTAKE_REPLY, ENRICHMENT_REPLY, RISK_REPLY, POLICY_BREAKING_DENIAL])
-    with contextlib.suppress(TransientError):
-        run_case(RAW_APPLICATION, _deps(llm), tracer)
+    run_case(RAW_APPLICATION, _deps(ScriptedLLM(POLICY_BREAKING_SCRIPT)), tracer)
     return tracer
 
 
@@ -112,16 +116,17 @@ def test_every_trace_event_has_all_rubric_fields(event: TraceEvent) -> None:
     assert set(RUBRIC_FIELDS) <= event.model_dump().keys()
 
 
-# ---------- failure (until M7 adds retry and escalation) ----------
-def test_policy_breaking_recommendation_is_traced_as_failed_span() -> None:
-    assert FAILED_TRACER.events[-1].status is TraceStatus.FAILED
+# ---------- a recommendation that keeps breaking policy is escalated ----------
+def test_policy_breaking_recommendation_ends_with_escalation_event() -> None:
+    assert FAILED_TRACER.events[-1].status is TraceStatus.ESCALATED
 
 
-def test_policy_breaking_recommendation_propagates_the_error() -> None:
-    llm = ScriptedLLM([INTAKE_REPLY, ENRICHMENT_REPLY, RISK_REPLY, POLICY_BREAKING_DENIAL])
+def test_policy_breaking_recommendation_is_referred_to_human() -> None:
+    llm = ScriptedLLM(POLICY_BREAKING_SCRIPT)
 
-    with pytest.raises(TransientError):
-        run_case(RAW_APPLICATION, _deps(llm), _tracer(RAW_APPLICATION))
+    result = run_case(RAW_APPLICATION, _deps(llm), _tracer(RAW_APPLICATION))
+
+    assert result.decision is Decision.REFER_TO_HUMAN
 
 
 # ---------- context bleed (State lecture, Use Case 5) ----------

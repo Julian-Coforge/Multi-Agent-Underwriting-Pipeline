@@ -2,7 +2,7 @@
 
 This is a living document. It explains how the underwriting pipeline works, what each file and function does, and what changed in each milestone. Every milestone PR updates it. For the reasons behind decisions, see [PLAN.md](PLAN.md) and the ADRs in [adr/](adr/).
 
-**Current state (end of M6):** the full four-agent pipeline runs end to end with `uw run <file>`. Every agent call is traced to a JSONL file and an optional console table. Three sample applications, one per outcome, have committed traces in `traces/`, and `uw report` turns those traces into a cost and latency analysis ([cost-latency.md](cost-latency.md)). Errors still stop the run; M7 adds retry and escalation.
+**Current state (end of M7):** the full four-agent pipeline runs end to end with `uw run <file>`. Every agent call is traced to a JSONL file and an optional console table. Three sample applications, one per outcome, have committed traces in `traces/`, and `uw report` turns those traces into a cost and latency analysis ([cost-latency.md](cost-latency.md)). A failing step is retried with backoff (3 attempts, waits of 0.5 s then 1.0 s); if it still fails, the case is escalated: it is referred to a human with the failed step recorded, and no later agent runs.
 
 ---
 
@@ -122,12 +122,36 @@ So any agent can be tested with fakes and no network, and the model vendor can c
 
 ## 3. Error flow
 
-| Error | Meaning | Examples | What happens (from M7) |
+| Error | Meaning | Examples | What happens |
 |---|---|---|---|
 | `TransientError` | A retry may succeed | Timeout, connection error, 429, 5xx, invalid JSON, output that fails validation, a decision that breaks policy | Retry with backoff, then escalate to a human |
 | `PermanentError` | A retry cannot help | 4xx bad request, refusal, `max_tokens` cut-off, missing application fields, an applicant unknown to a data source | Escalate to a human at once |
 
-Both inherit from `UnderwritingError` (`domain/errors.py`). Until M7, an error simply propagates. The CLI turns it into exit code 2 (permanent) or 3 (transient).
+Both inherit from `UnderwritingError` (`domain/errors.py`).
+
+### Retry, then escalate (M7)
+
+```
+step attempt 1 ──ok──▶ next step
+   │ TransientError            trace: status "retry"
+   ▼ wait 0.5 s
+step attempt 2 ──ok──▶ next step
+   │ TransientError            trace: status "retry"
+   ▼ wait 1.0 s
+step attempt 3 ──ok──▶ next step
+   │ any error                 trace: status "failed"
+   ▼
+escalate: orchestrator event "escalated"; CaseResult = refer_to_human + Escalation
+          (later agents never run, so no risk score or decision is made up)
+
+PermanentError on any attempt: status "failed", escalate at once (no retry, no wait)
+```
+
+- `pipeline/retry.py` owns the loop (`call_with_retry`) and the `RetryPolicy` (3 attempts, 0.5 s doubling). The wait goes through the injected `Sleeper`, so tests take no time.
+- Each attempt is its own trace event with its `attempt` number, so the trace shows exactly how many times a step was tried and why.
+- `run_case` never raises for a step failure. It catches `StepEscalatedError`, records the escalation in the trace and returns a referred `CaseResult`. `uw run` therefore exits 0 for an escalated case: the pipeline handled it as designed.
+- `--step enrichment` (two agents only) has no `CaseResult`, so there an escalation stops the run with exit code 2 (permanent) or 3 (transient).
+- `uw run --inject-fault STEP=N` makes the first N model calls for that step fail with a simulated timeout (`adapters/fault_injection.py`). N=2 shows recovery; N=3 shows escalation. The faulted calls are never sent, so they cost nothing.
 
 ---
 
@@ -156,7 +180,8 @@ Both inherit from `UnderwritingError` (`domain/errors.py`). Until M7, an error s
 
 | File | Contents |
 |---|---|
-| `orchestrator.py` | `PipelineDeps` holds the injected ports (LLM and the three data sources). One function per step runs that agent inside a tracer span: `run_intake`, `run_enrichment`, `run_risk_scoring`, `run_recommendation`. `run_intake_and_enrichment()` chains the first two (used by `--step enrichment`). **`run_case(application, deps, tracer) -> CaseResult`** runs all four in order: profile, then enriched case, then assessment, then recommendation (which also receives the enriched case). Each step's trace input names the previous agent as its `source`. Errors propagate for now; M7 adds retry and escalation here. |
+| `orchestrator.py` | `PipelineDeps` holds the injected ports (LLM, the three data sources, the `Sleeper`) and the `RetryPolicy`. One function per step runs that agent inside a tracer span, with retries (`_traced_step`): `run_intake`, `run_enrichment`, `run_risk_scoring`, `run_recommendation`. `run_intake_and_enrichment()` chains the first two (used by `--step enrichment`). **`run_case(application, deps, tracer) -> CaseResult`** runs all four in order: profile, then enriched case, then assessment, then recommendation (which also receives the enriched case). Each step's trace input names the previous agent as its `source`. If a step escalates, `run_case` stops, traces the escalation and returns `refer_to_human` with an `Escalation`; it never raises for a step failure. |
+| `retry.py` | `RetryPolicy(max_attempts=3, base_delay_seconds=0.5)` with `delay_after(attempt)`. `call_with_retry(attempt_once, step, policy, sleeper)` calls `attempt_once(attempt, retry_follows)` until it succeeds; a `TransientError` is retried after a wait, a `PermanentError` or the last failure raises `StepEscalatedError(step, attempts, error)`. |
 
 ### `src/underwriting/agents/`
 
@@ -177,7 +202,9 @@ There is one file per agent: `intake.py`, `enrichment.py`, `risk_scoring.py`, `r
 
 | File | Contents |
 |---|---|
-| `anthropic_llm.py` | `AnthropicLLM(client, model, effort="low")`. Its `complete()` calls `messages.create` with a JSON-schema output format and maps SDK exceptions to `TransientError` or `PermanentError`. The SDK's own retries are off (`max_retries=0`) so that our retry layer (M7) sees and traces every attempt. |
+| `anthropic_llm.py` | `AnthropicLLM(client, model, effort="low")`. Its `complete()` calls `messages.create` with a JSON-schema output format and maps SDK exceptions to `TransientError` or `PermanentError`. The SDK's own retries are off (`max_retries=0`) so that our retry layer sees and traces every attempt. |
+| `fault_injection.py` | `FaultInjectingLLM(inner, {step: n})` fails the first n calls for a step with a `TransientError` ("injected fault: simulated timeout"), before any request is sent. The step comes from the prompt version (`risk_scoring_v1` is `risk_scoring`). Used by `--inject-fault` and the M7 tests. |
+| `system_sleeper.py` | `SystemSleeper`: the real wait between retries (`time.sleep`). |
 | `jsonl_trace_sink.py` | `JsonlTraceSink(directory)`. `emit(event)` appends one JSON line to `<directory>/<case_id>.jsonl`; `path_for(case_id)` gives that path. It is append-only: re-running a case adds a new trace with a new `trace_id`. |
 | `system_clock.py` | `SystemClock`: `now()` returns UTC wall time for timestamps; `monotonic_ms()` is used for durations. |
 | `mock_sources.py` | `InMemoryCreditBureau`, `InMemoryClaimsHistory`, `InMemoryPropertyData`. They hold three known applicants: low risk (`123-45-6789`), borderline (`555-12-3456`) and high risk (`987-65-4321`), and three postcodes. An unknown applicant raises `PermanentError`; the message does not include the ID. |
@@ -189,8 +216,8 @@ There is one file per agent: `intake.py`, `enrichment.py`, `risk_scoring.py`, `r
 | `masking.py` | `mask_identifier(value)` keeps the last 4 characters: `123-45-6789` becomes `***-**-6789`. |
 | `pricing.py` | `PRICES` per model, and `call_cost_usd(model, input_tokens, output_tokens)`. Dated or suffixed model IDs are priced as their base model. |
 | `usage.py` | `UsageRecorder(inner)` wraps any `LLMClient` and records each request (even if the call then fails) and each response (tokens, model). |
-| `trace_event.py` | The trace schema. `TraceEvent` (fields in section 1), `TokenUsage` (`input`, `output`, `total`, where total must equal the sum; build it with `TokenUsage.of(in, out)`), and `TraceStatus` (`ok`, `failed`; M7 adds retry statuses). |
-| `tracer.py` | `Tracer(sink, clock, trace_id, case_id)`. `span(step=, agent=, llm=, run=, input_summary=, summarise=, attempt=1)` runs one agent attempt and emits one event (see section 1). `events` holds every event so far, for rendering. |
+| `trace_event.py` | The trace schema. `TraceEvent` (fields in section 1), `TokenUsage` (`input`, `output`, `total`, where total must equal the sum; build it with `TokenUsage.of(in, out)`), and `TraceStatus`: `ok`, `retry` (failed, another attempt follows), `failed` (failed, no attempt follows) and `escalated` (the orchestrator's hand-off to a human). |
+| `tracer.py` | `Tracer(sink, clock, trace_id, case_id)`. `span(step=, agent=, llm=, run=, input_summary=, summarise=, attempt=1, retry_follows=False)` runs one agent attempt and emits one event (see section 1); a `TransientError` with `retry_follows` is marked `retry`. `record_escalation(step, attempts, error)` emits the orchestrator's `escalated` event (zero tokens and cost). `events` holds every event so far, for rendering. |
 | `summaries.py` | `summarise_application`, `summarise_profile`, `summarise_enriched_case`, `summarise_assessment`, `summarise_recommendation`: the small, masked dicts that go into a trace's `input` and `output`. `summarise_case_result` is what the CLI prints at the end. |
 | `trace_render.py` | `render_trace(events)` returns the console table: one row per span with its input and output under it, and a totals line. |
 
@@ -204,24 +231,24 @@ There is one file per agent: `intake.py`, `enrichment.py`, `risk_scoring.py`, `r
 
 | Function | Purpose |
 |---|---|
-| `main(argv, llm_factory, out, clock, new_trace_id)` | Parses `uw run [--step {intake,enrichment,all}] [--show-trace] [--trace-dir DIR] <file>`. The default step is `all`. Wires the real adapters (Anthropic, mock sources, JSONL sink, system clock). Returns exit code 0 (OK), 2 (permanent failure) or 3 (transient failure). |
+| `main(argv, llm_factory, out, clock, new_trace_id, sleeper)` | Parses `uw run [--step {intake,enrichment,all}] [--show-trace] [--trace-dir DIR] [--inject-fault STEP=N] <file>`. The default step is `all`. Wires the real adapters (Anthropic, mock sources, JSONL sink, system clock). Returns exit code 0 (OK, including an escalated case), 2 (permanent failure) or 3 (transient failure). |
 | `load_application(path)` | Reads an application JSON file into a `RawApplication`. |
 | `run_intake(application, llm, out)` | Runs intake, then prints the profile (ID masked), tokens and cost. |
 | `run_report(traces_dir, out)` | `uw report [DIR]`: prints the cost and latency report for every trace in the folder (default `traces/`). |
 | `run_traced_case(application, deps, tracer, out, show_trace)` | Runs the full pipeline and prints the case result (decision and rationale). |
 | `run_traced_enrichment(...)` | The same for intake then enrichment only. |
-| `_run_and_report(work, label, tracer, out, show_trace)` | Shared by both: runs the work, prints its summary or its error with the right exit code, then the trace table if asked (on failure too). |
+| `_run_and_report(work, label, tracer, out, show_trace)` | Shared by both: runs the work, prints its summary, or why the run stopped with the right exit code, then the trace table if asked (on failure too). |
 | `build_llm()` | Real wiring: loads `.env`, creates the Anthropic client, reads `UNDERWRITING_MODEL` and `UNDERWRITING_EFFORT`. |
 
 ### `tests/`
 
 | Path | Contents |
 |---|---|
-| `fakes.py` | `ScriptedLLM` returns scripted replies or raises scripted errors, and records every request. `ExplodingPropertyData` fails a test if it is called. `FakeClock` makes every span last exactly `tick_ms` (250 ms by default). `InMemoryTraceSink` collects events in a list. |
+| `fakes.py` | `ScriptedLLM` returns scripted replies or raises scripted errors, and records every request. `ExplodingPropertyData` fails a test if it is called. `FakeClock` makes every span last exactly `tick_ms` (250 ms by default). `InMemoryTraceSink` collects events in a list. `RecordingSleeper` records waits instead of sleeping. `ForbiddenStepLLM` fails a test if a given step calls the model. |
 | `samples.py` | Known messages for APP-001 (raw application, profile, records, enriched case, assessment) and scripted model replies, shared by the tests. |
 | `test_style_guard.py` | Enforces one assertion per test, no branching in tests, `ids=` on every parametrize, and the core import rule. |
 | `unit/` | Fast tests, no network, run in CI. Arrange, Act, Assert with one assertion each. |
-| `integration/` | Agents wired through the real orchestrator and tracer, with only the model scripted. `test_intake_to_enrichment.py` (M3) and `test_full_pipeline.py` (M4): order of the four spans, each handoff, the schema test over every emitted event, and the context-bleed tests. |
+| `integration/` | Agents wired through the real orchestrator and tracer, with only the model scripted. `test_intake_to_enrichment.py` (M3) and `test_full_pipeline.py` (M4): order of the four spans, each handoff, the schema test over every emitted event, and the context-bleed tests. `test_retry_and_escalation.py` (M7): recovery after two faults, escalation after three (recommendation never called, no risk score), and a permanent error escalating after one attempt. |
 | `eval/` | Slow, paid twins that run the real model. They are deselected by default and skipped without an API key. Run them with `pytest -m slow -rs tests/eval`. |
 
 ---
@@ -246,12 +273,22 @@ uw run --step intake data/applications/app_001_low_risk.json
 uw run --step enrichment --show-trace data/applications/app_001_low_risk.json   # first two agents
 uw run --show-trace data/applications/app_001_low_risk.json                     # full pipeline
 uw report traces                                                                 # cost and latency
+uw run --show-trace --trace-dir /tmp/uw --inject-fault risk_scoring=2 data/applications/app_001_low_risk.json   # recovers
+uw run --show-trace --trace-dir /tmp/uw --inject-fault risk_scoring=3 data/applications/app_001_low_risk.json   # escalates
 ruff format --check . && ruff check . && mypy --strict src tests
 ```
 
 ---
 
 ## 7. Changelog
+
+### M7: failure handling, retry then escalate
+
+- Added `pipeline/retry.py`: `RetryPolicy` (3 attempts, 0.5 s then 1.0 s), `call_with_retry` and `StepEscalatedError`. Every step in the orchestrator now runs through it.
+- `run_case` now returns `refer_to_human` with an `Escalation` when a step escalates, instead of raising. Later agents are never called, so no score or decision is invented.
+- Trace statuses `retry` and `escalated` added; the orchestrator's escalation is a trace event with every rubric field.
+- Added `adapters/fault_injection.py` and `uw run --inject-fault STEP=N` to demonstrate recovery and escalation on demand, and `adapters/system_sleeper.py`.
+- Tests: 474 at 100% coverage, including the escalation path end to end and the guarantee that recommendation is never called after an escalation.
 
 ### M6: cost and latency analysis
 

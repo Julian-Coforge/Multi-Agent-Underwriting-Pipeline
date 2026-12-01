@@ -8,7 +8,7 @@ from typing import Any
 
 import pytest
 
-from tests.fakes import FakeClock, InMemoryTraceSink, ScriptedLLM
+from tests.fakes import FakeClock, InMemoryTraceSink, RecordingSleeper, ScriptedLLM
 from tests.samples import ENRICHMENT_REPLY, INTAKE_REPLY, NATIONAL_ID, RAW_APPLICATION
 from underwriting.adapters.mock_sources import (
     InMemoryClaimsHistory,
@@ -20,8 +20,10 @@ from underwriting.domain.models import EnrichedCase
 from underwriting.observability.trace_event import TraceEvent, TraceStatus
 from underwriting.observability.tracer import Tracer
 from underwriting.pipeline.orchestrator import PipelineDeps, run_intake_and_enrichment
+from underwriting.pipeline.retry import StepEscalatedError
 
 RUBRIC_FIELDS = ("agent", "input", "output", "duration_ms", "tokens")
+TIMEOUTS = [TransientError("APITimeoutError") for _ in range(3)]
 
 
 def _deps(llm: ScriptedLLM) -> PipelineDeps:
@@ -30,6 +32,7 @@ def _deps(llm: ScriptedLLM) -> PipelineDeps:
         credit_bureau=InMemoryCreditBureau(),
         claims_history=InMemoryClaimsHistory(),
         property_data=InMemoryPropertyData(),
+        sleeper=RecordingSleeper(),
     )
 
 
@@ -39,8 +42,8 @@ def _tracer() -> Tracer:
 
 def _failed_run_tracer() -> Tracer:
     tracer = _tracer()
-    deps = _deps(ScriptedLLM([INTAKE_REPLY, TransientError("APITimeoutError")]))
-    with contextlib.suppress(TransientError):
+    deps = _deps(ScriptedLLM([INTAKE_REPLY, *TIMEOUTS]))
+    with contextlib.suppress(StepEscalatedError):
         run_intake_and_enrichment(RAW_APPLICATION, deps, tracer)
     return tracer
 
@@ -95,15 +98,15 @@ def test_every_trace_event_has_all_rubric_fields(event: TraceEvent) -> None:
 
 
 # ---------- failure ----------
-def test_failed_enrichment_is_traced_as_failed_span() -> None:
+def test_failing_enrichment_traces_each_attempt() -> None:
     statuses = [event.status for event in FAILED_TRACER.events]
 
-    assert statuses == [TraceStatus.OK, TraceStatus.FAILED]
+    assert statuses == [TraceStatus.OK, TraceStatus.RETRY, TraceStatus.RETRY, TraceStatus.FAILED]
 
 
-def test_failed_enrichment_propagates_the_error() -> None:
+def test_failing_enrichment_raises_step_escalated() -> None:
     tracer = Tracer(InMemoryTraceSink(), FakeClock(), "trace-2", "APP-001")
-    deps = _deps(ScriptedLLM([INTAKE_REPLY, TransientError("APITimeoutError")]))
+    deps = _deps(ScriptedLLM([INTAKE_REPLY, *TIMEOUTS]))
 
-    with pytest.raises(TransientError):
+    with pytest.raises(StepEscalatedError):
         run_intake_and_enrichment(RAW_APPLICATION, deps, tracer)

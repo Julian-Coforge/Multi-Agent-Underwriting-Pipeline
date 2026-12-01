@@ -5,6 +5,8 @@ Usage:
     uw run --step enrichment --show-trace data/applications/app_001_low_risk.json
     uw run --show-trace data/applications/app_001_low_risk.json      (all four agents)
     uw report traces                                                 (cost and latency)
+    uw run --show-trace --inject-fault risk_scoring=2 <file>         (recovers on attempt 3)
+    uw run --show-trace --inject-fault risk_scoring=3 <file>         (escalates to a human)
 """
 
 import argparse
@@ -16,6 +18,7 @@ from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any, TextIO, cast
 
+from underwriting.adapters.fault_injection import STEPS, FaultInjectingLLM
 from underwriting.adapters.jsonl_trace_sink import JsonlTraceSink
 from underwriting.adapters.mock_sources import (
     InMemoryClaimsHistory,
@@ -23,6 +26,7 @@ from underwriting.adapters.mock_sources import (
     InMemoryPropertyData,
 )
 from underwriting.adapters.system_clock import SystemClock
+from underwriting.adapters.system_sleeper import SystemSleeper
 from underwriting.agents.intake import intake_agent
 from underwriting.domain.errors import PermanentError, TransientError
 from underwriting.domain.models import RawApplication
@@ -33,7 +37,8 @@ from underwriting.observability.trace_render import render_trace
 from underwriting.observability.tracer import Tracer
 from underwriting.observability.usage import UsageRecorder
 from underwriting.pipeline.orchestrator import PipelineDeps, run_case, run_intake_and_enrichment
-from underwriting.ports import Clock, LLMClient
+from underwriting.pipeline.retry import StepEscalatedError
+from underwriting.ports import Clock, LLMClient, Sleeper
 from underwriting.reporting.cost_report import build_report, load_events, render_report, verdict
 
 DEFAULT_MODEL = "claude-opus-5-5"
@@ -89,12 +94,9 @@ def _run_and_report(
     """
     try:
         summary = work()
-    except PermanentError as error:
-        print(f"pipeline failed permanently: {error}", file=out)
-        code = EXIT_PERMANENT_FAILURE
-    except TransientError as error:
-        print(f"pipeline failed (transient): {error}", file=out)
-        code = EXIT_TRANSIENT_FAILURE
+    except StepEscalatedError as escalated:
+        print(f"pipeline stopped: {escalated}", file=out)
+        code = EXIT_PERMANENT_FAILURE if escalated.permanent else EXIT_TRANSIENT_FAILURE
     else:
         print(label, file=out)
         print(json.dumps(summary, indent=2, ensure_ascii=False), file=out)
@@ -128,7 +130,11 @@ def run_traced_case(
     out: TextIO,
     show_trace: bool,
 ) -> int:
-    """Run all four agents with tracing and print the case result."""
+    """Run all four agents with tracing and print the case result.
+
+    An escalated case still exits 0: the pipeline handled the failure as designed
+    and the result (refer to a human, with the escalation) is printed.
+    """
     return _run_and_report(
         lambda: summarise_case_result(run_case(application, deps, tracer)),
         f"case result  {application.application_id}",
@@ -151,6 +157,13 @@ def build_llm() -> LLMClient:  # pragma: no cover - real network wiring, exercis
     return AnthropicLLM(client, model=model, effort=effort)
 
 
+def _fault(value: str) -> tuple[str, int]:
+    step, separator, count = value.partition("=")
+    if not separator or step not in STEPS or not count.isdigit():
+        raise argparse.ArgumentTypeError(f"expected STEP=N with STEP in {STEPS}, got {value!r}")
+    return step, int(count)
+
+
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="uw", description="Underwriting pipeline")
     commands = parser.add_subparsers(dest="command", required=True)
@@ -166,6 +179,14 @@ def _parser() -> argparse.ArgumentParser:
         ),
     )
     run.add_argument("--show-trace", action="store_true", help="print the trace table")
+    run.add_argument(
+        "--inject-fault",
+        action="append",
+        default=[],
+        metavar="STEP=N",
+        type=_fault,
+        help=f"make the first N model calls of STEP fail with a timeout; STEP is one of {STEPS}",
+    )
     run.add_argument(
         "--trace-dir", type=Path, default=DEFAULT_TRACE_DIR, help="where JSONL traces go"
     )
@@ -193,6 +214,7 @@ def main(
     out: TextIO = sys.stdout,
     clock: Clock | None = None,
     new_trace_id: Callable[[], str] = lambda: str(uuid.uuid4()),
+    sleeper: Sleeper | None = None,
 ) -> int:
     args = _parser().parse_args(argv)
     if args.command == "report":
@@ -203,11 +225,15 @@ def main(
 
     sink = JsonlTraceSink(args.trace_dir)
     tracer = Tracer(sink, clock or SystemClock(), new_trace_id(), application.application_id)
+    llm = llm_factory()
+    if args.inject_fault:
+        llm = FaultInjectingLLM(llm, dict(args.inject_fault))
     deps = PipelineDeps(
-        llm=llm_factory(),
+        llm=llm,
         credit_bureau=InMemoryCreditBureau(),
         claims_history=InMemoryClaimsHistory(),
         property_data=InMemoryPropertyData(),
+        sleeper=sleeper or SystemSleeper(),
     )
     run = run_traced_enrichment if args.step == "enrichment" else run_traced_case
     code = run(application, deps, tracer, out, args.show_trace)

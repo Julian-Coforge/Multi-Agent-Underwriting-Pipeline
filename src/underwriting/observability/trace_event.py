@@ -17,7 +17,9 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 class TraceStatus(StrEnum):
     OK = "ok"
-    FAILED = "failed"
+    RETRY = "retry"  # this attempt failed transiently and another attempt follows
+    FAILED = "failed"  # this attempt failed and no attempt follows
+    ESCALATED = "escalated"  # the orchestrator gave the case to a human
 
 
 class TokenUsage(BaseModel):
