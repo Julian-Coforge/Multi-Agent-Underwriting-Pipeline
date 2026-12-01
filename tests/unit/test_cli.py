@@ -18,6 +18,7 @@ from underwriting.cli import (
 )
 from underwriting.domain.errors import PermanentError, TransientError
 from underwriting.domain.models import RawApplication
+from underwriting.ports import LLMClient
 
 APPLICATION = RawApplication(
     application_id="APP-001", submitted_text="text", form_fields={"national_id": "123-45-6789"}
@@ -96,7 +97,7 @@ def test_main_run_intake_step_uses_injected_llm(tmp_path: Path) -> None:
     assert (
         main(
             argv,
-            llm_factory=lambda _model: ScriptedLLM([EXTRACTION]),
+            llm_factory=lambda _model, _timeout: ScriptedLLM([EXTRACTION]),
             out=io.StringIO(),
             default_model=lambda: FAKE_MODEL,
         )
@@ -106,7 +107,7 @@ def test_main_run_intake_step_uses_injected_llm(tmp_path: Path) -> None:
 
 def test_main_without_command_exits_with_usage_error() -> None:
     with pytest.raises(SystemExit):
-        main([], llm_factory=lambda _model: ScriptedLLM([]), out=io.StringIO())
+        main([], llm_factory=lambda _model, _timeout: ScriptedLLM([]), out=io.StringIO())
 
 
 # ---------- traced enrichment step ----------
@@ -120,7 +121,7 @@ def _run_enrichment_step(
     argv = ["run", "--step", "enrichment", "--trace-dir", str(tmp_path / "traces"), *flags]
     code = main(
         [*argv, str(_write_application(tmp_path))],
-        llm_factory=lambda _model: ScriptedLLM(script),
+        llm_factory=lambda _model, _timeout: ScriptedLLM(script),
         out=out,
         clock=FakeClock(),
         new_trace_id=lambda: "trace-1",
@@ -203,7 +204,7 @@ def _run_full(tmp_path: Path, script: list[str | Exception], *flags: str) -> tup
     out = io.StringIO()
     code = main(
         ["run", "--trace-dir", str(tmp_path / "traces"), *flags, str(_write_application(tmp_path))],
-        llm_factory=lambda _model: ScriptedLLM(script),
+        llm_factory=lambda _model, _timeout: ScriptedLLM(script),
         out=out,
         clock=FakeClock(),
         new_trace_id=lambda: "trace-1",
@@ -319,7 +320,7 @@ def _run_routed(tmp_path: Path, *flags: str, trace_dir: str = "traces") -> tuple
     argv = ["run", "--trace-dir", str(tmp_path / trace_dir), *flags]
     code = main(
         [*argv, str(_write_application(tmp_path))],
-        llm_factory=lambda model: ReplyByStepLLM(REPLIES_BY_STEP, model=model),
+        llm_factory=lambda model, _timeout: ReplyByStepLLM(REPLIES_BY_STEP, model=model),
         out=out,
         clock=FakeClock(),
         new_trace_id=lambda: "trace-1",
@@ -426,3 +427,37 @@ def test_main_compare_empty_folder_is_named(tmp_path: Path) -> None:
 def test_main_compare_single_folder_is_usage_error(tmp_path: Path) -> None:
     with pytest.raises(SystemExit):
         _compare(tmp_path, "all-opus")
+
+
+# ---------- request timeout (review items 1 and 3) ----------
+def _timeouts_passed(tmp_path: Path, *flags: str) -> list[float]:
+    seen: list[float] = []
+
+    def factory(model: str, timeout: float) -> LLMClient:
+        seen.append(timeout)
+        return ReplyByStepLLM(REPLIES_BY_STEP, model=model)
+
+    main(
+        ["run", "--trace-dir", str(tmp_path / "t"), *flags, str(_write_application(tmp_path))],
+        llm_factory=factory,
+        out=io.StringIO(),
+        clock=FakeClock(),
+        new_trace_id=lambda: "trace-1",
+        sleeper=RecordingSleeper(),
+        default_model=lambda: FAKE_MODEL,
+    )
+    return seen
+
+
+def test_main_default_request_timeout_is_sixty_seconds(tmp_path: Path) -> None:
+    assert _timeouts_passed(tmp_path) == [60.0]
+
+
+def test_main_request_timeout_flag_reaches_the_client(tmp_path: Path) -> None:
+    assert _timeouts_passed(tmp_path, "--request-timeout", "0.001") == [0.001]
+
+
+@pytest.mark.parametrize("value", ["0", "-1", "soon"], ids=["zero", "negative", "not-a-number"])
+def test_main_invalid_request_timeout_is_usage_error(tmp_path: Path, value: str) -> None:
+    with pytest.raises(SystemExit):
+        _timeouts_passed(tmp_path, "--request-timeout", value)

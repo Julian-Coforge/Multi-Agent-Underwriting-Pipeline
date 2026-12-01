@@ -53,15 +53,26 @@ def call_with_retry[T](
 
     ``retry_follows`` tells the attempt whether a failure would be retried, so the
     trace can mark it ``retry`` or ``failed``. A ``PermanentError`` is never retried.
+    Any other exception (an unclassified error or a bug) is treated as permanent and
+    escalated, so a step failure always ends with the case referred to a human,
+    never with the orchestrator raising.
     """
     for attempt in range(1, policy.max_attempts):
         try:
             return attempt_once(attempt, True)
         except TransientError:
             sleeper.sleep(policy.delay_after(attempt))
-        except PermanentError as error:
-            raise StepEscalatedError(step, attempt, error) from error
+        except Exception as error:
+            raise StepEscalatedError(step, attempt, _as_underwriting_error(error)) from error
     try:
         return attempt_once(policy.max_attempts, False)
-    except UnderwritingError as error:
-        raise StepEscalatedError(step, policy.max_attempts, error) from error
+    except Exception as error:
+        raise StepEscalatedError(
+            step, policy.max_attempts, _as_underwriting_error(error)
+        ) from error
+
+
+def _as_underwriting_error(error: Exception) -> UnderwritingError:
+    if isinstance(error, UnderwritingError):
+        return error
+    return PermanentError(f"unclassified {type(error).__name__}: {error}")

@@ -232,3 +232,41 @@ def test_escalation_event_is_emitted_to_sink() -> None:
     _tracer(sink).record_escalation("intake", 1, "PermanentError: bad")
 
     assert len(sink.events) == 1
+
+
+# ---------- backoff (review item 14) ----------
+def _backoff_event() -> TraceEvent:
+    tracer = _tracer()
+    tracer.record_backoff("risk_scoring", 2, 1.0)
+    return tracer.events[0]
+
+
+BACKOFF_EVENT = _backoff_event()
+
+
+def test_backoff_event_has_backoff_status() -> None:
+    assert BACKOFF_EVENT.status is TraceStatus.BACKOFF
+
+
+def test_backoff_event_duration_is_the_wait_in_milliseconds() -> None:
+    assert BACKOFF_EVENT.duration_ms == 1000.0
+
+
+def test_backoff_event_names_the_failed_attempt() -> None:
+    assert BACKOFF_EVENT.attempt == 2
+
+
+def test_backoff_event_is_by_the_orchestrator_at_no_cost() -> None:
+    assert (BACKOFF_EVENT.agent, BACKOFF_EVENT.cost_usd, BACKOFF_EVENT.tokens.total) == (
+        "orchestrator",
+        0.0,
+        0,
+    )
+
+
+def test_backoff_event_is_emitted_to_sink() -> None:
+    sink = InMemoryTraceSink()
+
+    _tracer(sink).record_backoff("intake", 1, 0.5)
+
+    assert len(sink.events) == 1

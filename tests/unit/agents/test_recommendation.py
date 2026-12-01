@@ -8,7 +8,7 @@ import pytest
 from tests.fakes import ScriptedLLM
 from tests.samples import ASSESSMENT, CASE, NATIONAL_ID
 from underwriting.agents.recommendation import recommendation_agent
-from underwriting.domain.errors import TransientError
+from underwriting.domain.errors import PolicyViolationError, TransientError
 from underwriting.domain.models import Decision, RiskAssessment
 
 APPROVAL = {"decision": "approve", "rationale": "Low score, strong credit, clean property."}
@@ -97,6 +97,59 @@ def test_recommendation_agent_denial_of_low_score_raises_transient_error() -> No
 def test_recommendation_agent_approval_of_middle_score_raises_transient_error() -> None:
     with pytest.raises(TransientError):
         recommendation_agent(_assessment_scoring(0.55), CASE, _llm_returning(APPROVAL))
+
+
+DENIAL = {"decision": "deny", "rationale": "Material risk."}
+
+# Review items 5 and 6: the guard at the exact band edges, one step either side, and
+# a denial in the refer-only band (a borderline applicant must never be denied silently).
+BLOCKED_DECISIONS = [
+    (0.4, APPROVAL),
+    (0.4000001, APPROVAL),
+    (0.55, DENIAL),
+    (0.7, DENIAL),
+    (0.6999999, DENIAL),
+    (0.7000001, APPROVAL),
+    (0.3999999, DENIAL),
+]
+ALLOWED_DECISIONS = [(0.3999999, APPROVAL), (0.7000001, DENIAL)]
+
+
+@pytest.mark.parametrize(
+    ("score", "reply"),
+    BLOCKED_DECISIONS,
+    ids=[
+        "approve_at_0.4",
+        "approve_just_above_0.4",
+        "deny_in_refer_band",
+        "deny_at_0.7",
+        "deny_just_below_0.7",
+        "approve_just_above_0.7",
+        "deny_just_below_0.4",
+    ],
+)
+def test_recommendation_agent_decision_outside_band_raises_policy_violation(
+    score: float, reply: Mapping[str, object]
+) -> None:
+    with pytest.raises(PolicyViolationError):
+        recommendation_agent(_assessment_scoring(score), CASE, _llm_returning(reply))
+
+
+@pytest.mark.parametrize(
+    ("score", "reply"),
+    ALLOWED_DECISIONS,
+    ids=["approve_just_below_0.4", "deny_just_above_0.7"],
+)
+def test_recommendation_agent_decision_inside_band_is_returned(
+    score: float, reply: Mapping[str, object]
+) -> None:
+    result = recommendation_agent(_assessment_scoring(score), CASE, _llm_returning(reply))
+
+    assert result.decision.value == reply["decision"]
+
+
+def test_policy_violation_is_retried_as_transient_error() -> None:
+    assert issubclass(PolicyViolationError, TransientError)
 
 
 # ---------- failure paths ----------

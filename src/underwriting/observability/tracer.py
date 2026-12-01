@@ -88,7 +88,7 @@ class Tracer:
     def record_escalation(self, step: str, attempts: int, error: str) -> None:
         """Emit the orchestrator's decision to hand the case to a human.
 
-        It is an event like any other, with every rubric field present: no model
+        It is an event like any other, with every required field present: no model
         call was made, so tokens and cost are zero and there is no model.
         """
         event = TraceEvent(
@@ -107,6 +107,33 @@ class Tracer:
             model=None,
             prompt_version=None,
             error=error,
+            timestamp=self._clock.now(),
+        )
+        self._events.append(event)
+        self._sink.emit(event)
+
+    def record_backoff(self, step: str, after_attempt: int, seconds: float) -> None:
+        """Emit the wait between two attempts, so case latency includes it.
+
+        Without this event, a retried case's total would be the sum of its model
+        calls only, understating latency by the backoff (1.5 s for two retries).
+        """
+        event = TraceEvent(
+            trace_id=self._trace_id,
+            case_id=self._case_id,
+            span_id=f"{len(self._events) + 1:02d}",
+            step=step,
+            agent="orchestrator",
+            attempt=after_attempt,
+            status=TraceStatus.BACKOFF,
+            input={"failed_attempt": after_attempt},
+            output={"waited_seconds": seconds},
+            duration_ms=round(seconds * 1000, 1),
+            tokens=TokenUsage.of(0, 0),
+            cost_usd=0.0,
+            model=None,
+            prompt_version=None,
+            error=None,
             timestamp=self._clock.now(),
         )
         self._events.append(event)

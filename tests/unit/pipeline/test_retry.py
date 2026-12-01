@@ -160,3 +160,21 @@ def test_single_attempt_policy_escalates_without_waiting() -> None:
         call_with_retry(_FailingAttempts(_timeouts(1)), "intake", policy, sleeper)
 
     assert sleeper.waits == []
+
+
+# ---------- unclassified exceptions (review item 1) ----------
+UNCLASSIFIED_ESCALATION = _escalation(_FailingAttempts([KeyError("surprise")]))
+
+
+def test_call_with_retry_unclassified_exception_escalates_after_one_attempt() -> None:
+    assert UNCLASSIFIED_ESCALATION.attempts == 1
+
+
+def test_call_with_retry_unclassified_exception_escalates_as_permanent() -> None:
+    assert UNCLASSIFIED_ESCALATION.permanent is True
+
+
+def test_call_with_retry_unclassified_exception_on_last_attempt_escalates() -> None:
+    escalated = _escalation(_FailingAttempts([*_timeouts(2), KeyError("surprise")]))
+
+    assert escalated.error == "PermanentError: unclassified KeyError: 'surprise'"

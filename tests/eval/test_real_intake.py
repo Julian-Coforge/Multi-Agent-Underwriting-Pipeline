@@ -5,6 +5,7 @@ Deselected by default and in CI. Run locally with:
 """
 
 import os
+from datetime import date
 from pathlib import Path
 
 import pytest
@@ -41,3 +42,15 @@ def test_real_intake_agent_extracts_sum_insured(profile: ApplicantProfile) -> No
 
 def test_real_intake_agent_reports_no_prior_claims(profile: ApplicantProfile) -> None:
     assert profile.declared_prior_claims == ()
+
+
+def test_real_intake_agent_extracts_date_of_birth(profile: ApplicantProfile) -> None:
+    assert profile.date_of_birth == date(1986, 4, 12)
+
+
+def test_real_intake_agent_extracts_postcode(profile: ApplicantProfile) -> None:
+    assert profile.property_postcode == "02139"
+
+
+def test_real_intake_agent_national_id_matches_the_form(profile: ApplicantProfile) -> None:
+    assert profile.national_id == "123-45-6789"

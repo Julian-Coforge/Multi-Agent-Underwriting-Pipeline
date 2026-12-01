@@ -15,15 +15,20 @@ concurrency:
 
 jobs:
   quality:
-    name: Lint, type-check, test, audit
+    name: Lint, type-check, test, audit (Python ${{ matrix.python-version }})
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        # 3.12 is the minimum supported version (pyproject); 3.14 is what development uses.
+        python-version: ["3.12", "3.14"]
     steps:
       - uses: actions/checkout@v4
 
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.12"
+          python-version: ${{ matrix.python-version }}
           cache: pip
 
       - name: Install

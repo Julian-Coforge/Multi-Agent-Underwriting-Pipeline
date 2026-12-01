@@ -14,7 +14,7 @@ Can the pipeline run intake and enrichment on Claude Haiku 5.5 and keep Claude O
 | `mixed` | Haiku 5.5 | Haiku 5.5 | Opus 5.5 | Opus 5.5 |
 | `all-haiku` | Haiku 5.5 | Haiku 5.5 | Haiku 5.5 | Haiku 5.5 |
 
-Why this split: intake extracts fields from text, and enrichment summarises records that code has already fetched. Neither decides anything. Risk scoring and recommendation are the judgement steps, so they keep the stronger model. Code still guards both ends: intake rejects missing data, and the policy guard rejects a decision outside the risk bands, whichever model produced it.
+Why this split: intake extracts fields from text, and its identity fields are checked against the form in code. Risk scoring and recommendation make the final judgement, so they keep the stronger model. Enrichment is the debatable step. Code fetches the records, but the model writes `conflicts_with_declared`, and that list drives decisions: the undeclared claims it found are what led to APP-002's denial. Moving enrichment to Haiku therefore moves a step that affects decisions, and the comparison below is partly a test of whether Haiku finds the same conflicts. Code still guards the end of the pipeline: the policy guard rejects a decision outside the risk bands, whichever model produced it.
 
 The model is configuration, not code. `ModelRoutingLLM` (`adapters/model_router.py`) is one `LLMClient` that forwards each request to the client for its step, so no agent, prompt or orchestrator code changed. Every trace event records the model that actually answered, so the routing is auditable span by span. Effort stays at `low` for every model.
 
@@ -69,16 +69,16 @@ Every span succeeded on its first attempt. No configuration needed a retry or es
 
 ### What the numbers say
 
-- **Mixed routing halves the cost and keeps every decision.** Moving intake and enrichment to Haiku cut the cost per case by 48%, from $0.030 to $0.016. All the remaining cost is the two Opus judgement steps. It is also 1.9 s faster on average, because the two Haiku calls take about half as long as the Opus calls.
+- **Mixed routing halves the cost and kept every decision in this sample.** Moving intake and enrichment to Haiku cut the cost per case by 48%, from $0.030 to $0.016. All the remaining cost is the two Opus judgement steps. It is also 1.9 s faster on average, because the two Haiku calls take about half as long as the Opus calls.
 - **Token counts barely moved.** Haiku used the same input tokens and a similar number of output tokens, so the saving comes from the price per token (40 times lower), not from shorter answers. That supports M6's estimate: re-pricing Opus tokens on Haiku predicted $0.0008 per case for all-Haiku, and the measured figure is $0.0007.
 - **All-Haiku agreed on all three decisions too, but its risk scores moved.** Haiku scored APP-002 at 0.92 (Opus: 0.95) and APP-003 at 0.45 (Opus: 0.50). Both landed in the same policy band, so the decisions match. But 0.45 is close to the 0.4 approve threshold. A small shift on a borderline case would change the band, and the policy guard would then allow an approval that Opus would not have reached. Three cases cannot show how often that happens.
 - **No configuration is real-time.** Even all-Haiku has a p95 of 7.1 s against the 5 s limit, because the four calls still run in sequence. M6's verdict stands: run underwriting as a batch job.
 
-### Recommendation
+### Conclusion
 
-Adopt **mixed** routing. It halves the cost with no change to any decision in this sample, and it keeps Opus on the two steps that judge risk and decide. Through the Message Batches API (50% off), mixed routing comes to about $0.008 per case, or about $79 a month at 10,000 cases.
+Mixed routing is a **candidate, pending a labelled evaluation**. It is not ready to adopt. It halved the cost and kept every decision here, and Haiku found the same undeclared claims for APP-002 that Opus did. But three hand-written cases show consistency with the baseline, not accuracy, and this run cannot show how often Haiku's enrichment would miss a conflict that changes a decision. If the evaluation confirms it, mixed routing through the Message Batches API would come to about $0.008 per case, or about $79 a month at 10,000 cases.
 
-Do not move risk scoring and recommendation to Haiku on this evidence. Agreement on three hand-written cases is consistency with the baseline, not accuracy, and the borderline case already scored closer to the approve threshold on Haiku. The next step would be an eval over a labelled set of applications, with extra cases near the 0.4 and 0.7 thresholds.
+All-Haiku is not a candidate on this evidence: the borderline case already scored closer to the approve threshold. The evaluation needed for either is a labelled set of applications that includes cases near the 0.4 and 0.7 thresholds and cases with subtle conflicts between the declared and recorded history.
 
 ## Caveats
 

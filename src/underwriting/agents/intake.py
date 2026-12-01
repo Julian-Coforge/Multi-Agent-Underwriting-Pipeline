@@ -1,12 +1,43 @@
 """Intake agent: RawApplication in, ApplicantProfile out (ADR-0001)."""
 
 from underwriting.agents._output import parse_json_object, validate_output
-from underwriting.domain.errors import PermanentError
+from underwriting.domain.errors import PermanentError, TransientError
 from underwriting.domain.models import ApplicantProfile, RawApplication
 from underwriting.ports import LLMClient, LLMRequest
 from underwriting.prompts import intake as prompt
 
 AGENT = "intake"
+
+# Form fields that are the source of truth for the profile field of the same meaning.
+# The national ID keys the credit and claims lookups, so a model misreading it would
+# score the wrong person; the form value is used, and a disagreement is an error.
+FORM_FIELD_FOR = {"national_id": "national_id", "coverage_type": "coverage_requested"}
+
+
+def _normalise(field: str, value: object) -> str:
+    text = str(value).strip()
+    if field == "national_id":
+        return "".join(character for character in text if character.isalnum())
+    return text.lower()
+
+
+def reconcile_with_form(data: dict[str, object], application: RawApplication) -> dict[str, object]:
+    """Overwrite model-extracted identity fields with the submitted form values.
+
+    A field the form does not carry keeps the model's value. A field the model read
+    differently from the form raises ``TransientError``: the model misread the
+    application, so a retry may succeed, and the case is never scored on a guess.
+    """
+    reconciled = dict(data)
+    for field, form_key in FORM_FIELD_FOR.items():
+        if form_key not in application.form_fields:
+            continue
+        form_value = application.form_fields[form_key].strip()
+        extracted = reconciled.get(field)
+        if extracted is not None and _normalise(field, extracted) != _normalise(field, form_value):
+            raise TransientError(f"{AGENT}: extracted {field} does not match the submitted form")
+        reconciled[field] = form_value.lower() if field == "coverage_type" else form_value
+    return reconciled
 
 
 def build_intake_request(application: RawApplication) -> LLMRequest:
@@ -26,9 +57,11 @@ def intake_agent(application: RawApplication, llm: LLMClient) -> ApplicantProfil
     """Extract a validated applicant profile from a raw application.
 
     The application ID always comes from the input, never from the model, so the
-    model cannot attach its output to a different case. A model-reported missing
-    field is permanent (the application itself is incomplete, so a retry cannot
-    fix it); output that fails validation is transient (a retry may succeed).
+    model cannot attach its output to a different case. The national ID and
+    coverage type come from the form when it has them (``reconcile_with_form``).
+    A model-reported missing field is permanent (the application itself is
+    incomplete, so a retry cannot fix it); output that fails validation, or an
+    identity field that disagrees with the form, is transient (a retry may succeed).
     """
     response = llm.complete(build_intake_request(application))
     data = parse_json_object(response.content, AGENT)
@@ -37,6 +70,7 @@ def intake_agent(application: RawApplication, llm: LLMClient) -> ApplicantProfil
     if missing:
         raise PermanentError(f"{AGENT}: application is missing required fields: {missing}")
 
+    reconciled = reconcile_with_form(data, application)
     return validate_output(
-        ApplicantProfile, {**data, "application_id": application.application_id}, AGENT
+        ApplicantProfile, {**reconciled, "application_id": application.application_id}, AGENT
     )

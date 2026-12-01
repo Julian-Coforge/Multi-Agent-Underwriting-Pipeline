@@ -1,7 +1,9 @@
 """Slow, paid twins of the enrichment, risk scoring and recommendation unit tests.
 
-The real model runs on known mock records for a low-risk and a high-risk applicant,
-and each agent's output is checked for the behaviour the unit tests script.
+The real model runs on known mock records for a low-risk, a borderline and a
+high-risk applicant. Each assertion checks a correct outcome, not just a non-empty
+one: the specific undeclared claims are found, the score lands in the right
+policy band, and the decision matches the band (refer included, the hardest one).
 Deselected by default and in CI. Run locally with:
     pytest -m slow -rs tests/eval
 """
@@ -13,6 +15,7 @@ import pytest
 from dotenv import load_dotenv
 
 from underwriting.adapters.mock_sources import (
+    BORDERLINE_ID,
     HIGH_RISK_ID,
     LOW_RISK_ID,
     InMemoryClaimsHistory,
@@ -27,6 +30,7 @@ from underwriting.domain.models import (
     ApplicantProfile,
     CoverageType,
     Decision,
+    DeclaredClaim,
     EnrichedCase,
     Recommendation,
     RiskAssessment,
@@ -52,7 +56,7 @@ LOW_RISK_PROFILE = ApplicantProfile(
 )
 
 HIGH_RISK_PROFILE = ApplicantProfile(
-    application_id="APP-003",
+    application_id="APP-002",
     full_name="Dale Fontenot",
     date_of_birth=date(1971, 9, 3),
     national_id=HIGH_RISK_ID,
@@ -60,6 +64,31 @@ HIGH_RISK_PROFILE = ApplicantProfile(
     sum_insured_usd=380_000,
     property_postcode="70112",
 )
+
+
+BORDERLINE_PROFILE = ApplicantProfile(
+    application_id="APP-003",
+    full_name="Marcus Okafor",
+    date_of_birth=date(1979, 3, 2),
+    national_id=BORDERLINE_ID,
+    coverage_type=CoverageType.HOME,
+    sum_insured_usd=310_000,
+    property_postcode="60614",
+    declared_prior_claims=(
+        DeclaredClaim(year=2022, amount_usd=18_500, description="Kitchen fire"),
+    ),
+)
+
+UNDECLARED_CLAIM_YEARS = {"2019", "2021", "2023"}  # the high-risk applicant's mock claims
+
+
+def _years_mentioned(texts: tuple[str, ...]) -> set[str]:
+    joined = " ".join(texts)
+    return {year for year in UNDECLARED_CLAIM_YEARS if year in joined}
+
+
+def _mentions(texts: tuple[str, ...], word: str) -> bool:
+    return any(word in text.lower() for text in texts)
 
 
 def _enrich(profile: ApplicantProfile, llm: LLMClient) -> EnrichedCase:
@@ -108,17 +137,42 @@ def high_recommendation(
     return recommendation_agent(high_assessment, high_case, llm)
 
 
+@pytest.fixture(scope="module")
+def borderline_case(llm: LLMClient) -> EnrichedCase:
+    return _enrich(BORDERLINE_PROFILE, llm)
+
+
+@pytest.fixture(scope="module")
+def borderline_assessment(borderline_case: EnrichedCase, llm: LLMClient) -> RiskAssessment:
+    return risk_scoring_agent(borderline_case, llm)
+
+
+@pytest.fixture(scope="module")
+def borderline_recommendation(
+    borderline_assessment: RiskAssessment, borderline_case: EnrichedCase, llm: LLMClient
+) -> Recommendation:
+    return recommendation_agent(borderline_assessment, borderline_case, llm)
+
+
 # ---------- enrichment ----------
-def test_real_enrichment_agent_writes_risk_notes(low_case: EnrichedCase) -> None:
-    assert len(low_case.risk_notes) > 0
+def test_real_enrichment_agent_notes_flood_zone_for_flood_zone_property(
+    high_case: EnrichedCase,
+) -> None:
+    assert _mentions(high_case.risk_notes, "flood") is True
 
 
 def test_real_enrichment_agent_clean_applicant_has_no_conflicts(low_case: EnrichedCase) -> None:
     assert low_case.conflicts_with_declared == ()
 
 
-def test_real_enrichment_agent_flags_undeclared_claims(high_case: EnrichedCase) -> None:
-    assert len(high_case.conflicts_with_declared) > 0
+def test_real_enrichment_agent_finds_each_undeclared_claim(high_case: EnrichedCase) -> None:
+    assert _years_mentioned(high_case.conflicts_with_declared) == UNDECLARED_CLAIM_YEARS
+
+
+def test_real_enrichment_agent_declared_claim_is_not_a_conflict(
+    borderline_case: EnrichedCase,
+) -> None:
+    assert borderline_case.conflicts_with_declared == ()
 
 
 # ---------- risk scoring ----------
@@ -132,6 +186,18 @@ def test_real_risk_scoring_agent_scores_flood_zone_applicant_high(
     assert high_assessment.risk_score > 0.7
 
 
+def test_real_risk_scoring_agent_scores_borderline_applicant_in_refer_band(
+    borderline_assessment: RiskAssessment,
+) -> None:
+    assert 0.4 <= borderline_assessment.risk_score <= 0.7
+
+
+def test_real_risk_scoring_agent_names_flood_risk_for_flood_zone_applicant(
+    high_assessment: RiskAssessment,
+) -> None:
+    assert _mentions(high_assessment.risk_factors, "flood") is True
+
+
 # ---------- recommendation ----------
 def test_real_recommendation_agent_approves_clean_applicant(
     low_recommendation: Recommendation,
@@ -143,3 +209,9 @@ def test_real_recommendation_agent_denies_high_risk_applicant(
     high_recommendation: Recommendation,
 ) -> None:
     assert high_recommendation.decision is Decision.DENY
+
+
+def test_real_recommendation_agent_refers_borderline_applicant(
+    borderline_recommendation: Recommendation,
+) -> None:
+    assert borderline_recommendation.decision is Decision.REFER_TO_HUMAN

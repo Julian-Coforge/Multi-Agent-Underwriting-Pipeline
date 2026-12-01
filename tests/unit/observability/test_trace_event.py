@@ -1,4 +1,4 @@
-"""The trace event schema refuses an event that lacks a rubric field."""
+"""The trace event schema refuses an event that lacks a required field."""
 
 from datetime import UTC, datetime
 from typing import Any
@@ -27,7 +27,7 @@ EVENT: dict[str, Any] = {
     "timestamp": datetime(2026, 12, 1, tzinfo=UTC),
 }
 
-RUBRIC_FIELDS = ["agent", "input", "output", "duration_ms", "tokens"]
+REQUIRED_FIELDS = ["agent", "input", "output", "duration_ms", "tokens"]
 
 
 def test_trace_event_valid_event_round_trips_through_json() -> None:
@@ -36,8 +36,8 @@ def test_trace_event_valid_event_round_trips_through_json() -> None:
     assert TraceEvent.model_validate_json(event.model_dump_json()) == event
 
 
-@pytest.mark.parametrize("field", RUBRIC_FIELDS, ids=RUBRIC_FIELDS)
-def test_trace_event_missing_rubric_field_is_rejected(field: str) -> None:
+@pytest.mark.parametrize("field", REQUIRED_FIELDS, ids=REQUIRED_FIELDS)
+def test_trace_event_missing_required_field_is_rejected(field: str) -> None:
     incomplete = {key: value for key, value in EVENT.items() if key != field}
 
     with pytest.raises(ValidationError):
