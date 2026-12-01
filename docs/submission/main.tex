@@ -1,0 +1,2021 @@
+\documentclass[10pt,a4paper]{article}
+% Week 8 lab submission: multi-agent insurance underwriting pipeline.
+% Overleaf: upload this file plus the screenshots/ folder (docs/screenshots in the repo).
+% Locally: compile from docs/submission/ and the images are found in ../screenshots/.
+
+\usepackage[T1]{fontenc}
+\usepackage[utf8]{inputenc}
+\usepackage{lmodern}
+\usepackage[margin=16mm]{geometry}
+\usepackage{graphicx}
+\usepackage{pdflscape}
+\usepackage{xcolor}
+\usepackage{listings}
+\usepackage{tabularx}
+\usepackage{booktabs}
+\usepackage{array}
+\usepackage{enumitem}
+\usepackage{needspace}
+\usepackage{fancyhdr}
+\usepackage[hidelinks]{hyperref}
+
+\graphicspath{{screenshots/}{../screenshots/}}
+
+\definecolor{ink}{HTML}{1F2328}
+\definecolor{muted}{HTML}{57606A}
+\definecolor{accent}{HTML}{0B5CAD}
+\definecolor{codebg}{HTML}{F6F8FA}
+\definecolor{rule}{HTML}{D0D7DE}
+\definecolor{kw}{HTML}{CF222E}
+\definecolor{str}{HTML}{0A3069}
+\definecolor{com}{HTML}{6E7781}
+\definecolor{num}{HTML}{8C959F}
+
+\lstdefinestyle{base}{
+  basicstyle=\ttfamily\scriptsize,
+  backgroundcolor=\color{codebg},
+  frame=single, rulecolor=\color{rule},
+  breaklines=true, breakatwhitespace=false,
+  postbreak=\mbox{\textcolor{muted}{$\hookrightarrow$}\space},
+  columns=fullflexible, keepspaces=true,
+  showstringspaces=false, tabsize=4,
+  upquote=true,
+  xleftmargin=1.2em, framexleftmargin=1.2em,
+}
+\lstdefinestyle{py}{
+  style=base, language=Python,
+  numbers=left, numberstyle=\tiny\color{num}, numbersep=6pt,
+  keywordstyle=\color{kw}, stringstyle=\color{str}, commentstyle=\color{com},
+  morekeywords={self,None,True,False,async,await},
+}
+\lstdefinestyle{yaml}{
+  style=base,
+  numbers=left, numberstyle=\tiny\color{num}, numbersep=6pt,
+  comment=[l]{\#}, commentstyle=\color{com},
+  morestring=[b]", stringstyle=\color{str},
+}
+\lstdefinestyle{plain}{style=base, xleftmargin=0pt, framexleftmargin=0pt}
+
+\newcommand{\evidence}[2]{%
+  \par\Needspace{10\baselineskip}\medskip\noindent{\color{accent}\bfseries Figure #1}\par
+  \noindent{\color{muted}\small #2}\par\smallskip}
+
+\pagestyle{fancy}
+\fancyhf{}
+\renewcommand{\headrulewidth}{0pt}
+\fancyfoot[L]{\color{muted}\footnotesize Week 8 lab: multi-agent insurance underwriting pipeline}
+\fancyfoot[R]{\color{muted}\footnotesize Page \thepage}
+
+\setlist{itemsep=1pt,topsep=3pt}
+\setlength{\parindent}{0pt}
+\setlength{\parskip}{4pt}
+\color{ink}
+
+\begin{document}
+
+\begin{titlepage}
+\centering
+\vspace*{45mm}
+{\Huge\bfseries Multi-Agent Insurance\\[4pt] Underwriting Pipeline\par}
+\vspace{6mm}
+{\Large\color{muted} Week 8 lab submission\par}
+{\large\color{muted} Julian Marchington\par}
+\vspace{14mm}
+\begin{minipage}{0.9\linewidth}
+\raggedright
+Four agents (intake, enrichment, risk scoring, recommendation), each making one Claude call
+(Claude Opus 5.5, effort low), wired by explicit message passing in Python. Every agent attempt is
+traced to JSONL, transient failures are retried with backoff and then escalated to a human, and
+GitHub Actions runs format, lint, strict type checking, 474 tests at 100\% coverage and a dependency
+audit on every push.
+
+\medskip
+\small
+\begin{tabularx}{\linewidth}{@{}l l X@{}}
+\toprule
+\textbf{\#} & \textbf{Section} & \textbf{Evidence in this document} \\
+\midrule
+1 & State / memory design & ADR-0001, decided before implementation \\
+2 & Agents and unit tests & Test code and passing runs for all four agents, real-model run, evals \\
+3 & Pipeline wiring & Orchestrator, typed handoff messages, integration tests, full run \\
+4 & Tracing & Tracer, trace event schema, tests, traced run \\
+5 & Three traced applications & Approve, deny and refer traces \\
+6 & Cost and latency & \texttt{uw report} output and the written analysis \\
+7 & Failure handling & Retry and escalation code, recovery and escalation runs, tests \\
+8 & CI & Green GitHub Actions run and the workflow file \\
+\midrule
+9 & Extension: model routing & Haiku/Opus routing per agent, measured against all-Opus and all-Haiku \\
+\bottomrule
+\end{tabularx}
+
+\medskip
+{\color{muted}\footnotesize All applicants are mock data. National IDs are masked to the last four
+characters in every trace and output. Code listings are the files as committed for each milestone.}
+\end{minipage}
+\end{titlepage}
+
+\clearpage
+\section{State and memory design}
+The decision record below was written and accepted in milestone M0, before any orchestrator code. It is reproduced from \texttt{docs/adr/0001-state-pattern.md}.
+
+\subsection*{ADR-0001: Agents share state by explicit message passing}
+\begin{itemize}
+\item \textbf{Status:} Accepted
+\item \textbf{Decided before:} any orchestrator code
+\end{itemize}
+\subsection*{Context}
+The pipeline has four agents: intake, enrichment, risk scoring and recommendation. Each makes one LLM call. The State and Memory Management lecture offers two ways for agents to share what they know:
+
+\begin{enumerate}
+\item \textbf{Shared state store:} one case record (a dict, file or database) that every agent reads and writes.
+\item \textbf{Message passing:} each agent's output is handed explicitly to the next agent as its input. No agent reads a store it was not given.
+\end{enumerate}
+The lecture also names three failure modes that poor memory design causes: stale data, context bleed between cases, and unbounded growth.
+
+\subsection*{Decision}
+Use \textbf{explicit message passing with typed, immutable handoffs}.
+
+\begin{lstlisting}[style=plain]
+RawApplication -> intake_agent -> ApplicantProfile
+ApplicantProfile (+ injected data sources) -> enrichment_agent -> EnrichedCase
+EnrichedCase -> risk_scoring_agent -> RiskAssessment
+RiskAssessment + EnrichedCase -> recommendation_agent -> Recommendation
+\end{lstlisting}
+
+The orchestrator (\texttt{run\_case()}) is the only code that moves a message from one agent to the next. The messages are frozen Pydantic models (\texttt{src/underwriting/domain/models.py}) with \texttt{extra="forbid"}.
+
+\subsubsection*{What each agent reads and produces}
+\begin{center}\small
+\begin{tabularx}{\linewidth}{@{}>{\raggedright\arraybackslash}X >{\raggedright\arraybackslash}X >{\raggedright\arraybackslash}X@{}}
+\toprule
+\textbf{Agent} & \textbf{Reads} & \textbf{Produces} \\
+\midrule
+\texttt{intake\_agent} & \texttt{RawApplication}: free text plus form fields & \texttt{ApplicantProfile}: validated applicant, coverage type, sum insured, declared claims \\
+\texttt{enrichment\_agent} & \texttt{ApplicantProfile}, plus results from \texttt{CreditBureau}, \texttt{ClaimsHistory}, \texttt{PropertyData} ports & \texttt{EnrichedCase}: profile plus credit report, claims history, property report, risk notes, conflicts with declared data \\
+\texttt{risk\_scoring\_agent} & \texttt{EnrichedCase} & \texttt{RiskAssessment}: score 0.0 to 1.0, risk factors, rationale \\
+\texttt{recommendation\_agent} & \texttt{RiskAssessment} and \texttt{EnrichedCase} & \texttt{Recommendation}: approve, deny or refer, with rationale \\
+\bottomrule
+\end{tabularx}
+
+\end{center}
+\subsubsection*{Memory scope}
+\begin{itemize}
+\item \textbf{Short-term (working) memory:} one \texttt{CaseContext} created fresh inside each \texttt{run\_case()} call and discarded when it returns. Nothing is module-level or shared between cases.
+\item \textbf{Long-term memory:} an append-only trace file per case (\texttt{traces/\textless{}case\_id\textgreater{}.jsonl}) and the final \texttt{CaseResult}. They are written for audit and cost reporting only. No agent reads them during a run, so they cannot feed stale data into a decision.
+\end{itemize}
+\subsection*{Rationale}
+\begin{center}\small
+\begin{tabularx}{\linewidth}{@{}>{\raggedright\arraybackslash}X >{\raggedright\arraybackslash}X >{\raggedright\arraybackslash}X@{}}
+\toprule
+\textbf{Concern} & \textbf{Shared store} & \textbf{Message passing} \\
+\midrule
+An agent reads or overwrites a field it should not & Possible: every agent sees the whole record & Impossible: an agent only receives its input type, and messages are frozen \\
+Stale data (an agent reads before the earlier step wrote) & Possible if steps run out of order & Impossible: the next agent cannot run without the previous agent's output \\
+Context bleed between cases & Possible if the store is not reset per case & Prevented: a fresh context per case, tested explicitly \\
+Unit testing an agent & Needs a pre-filled store & Call the function with one hardcoded message \\
+Tracing & Must diff the store to see what changed & Each handoff is a natural trace boundary: input and output are whole messages \\
+Failure handling & A missing field may go unnoticed & A missing \texttt{RiskAssessment} is a type error; an escalation is its own type \\
+Cost & Least plumbing & More explicit plumbing at each handoff \\
+\bottomrule
+\end{tabularx}
+
+\end{center}
+The extra plumbing is four function calls in one orchestrator. In return, the four hardest requirements get easier: isolated agent tests, legible traces, correct wiring, and failure handling that cannot produce a silent wrong answer.
+
+\subsection*{Consequences}
+\begin{itemize}
+\item Adding a field means changing the message type, which mypy and Pydantic check everywhere it is used.
+\item An escalated case ends as \texttt{CaseResult(decision=REFER\_TO\_HUMAN, escalation=...)}. The model forbids an escalated case from carrying any other decision.
+\item If cases later span days (State lecture, Use Case 3), the same messages can be persisted as a case log without changing the agents.
+\end{itemize}
+\subsection*{Alternatives rejected}
+\begin{itemize}
+\item \textbf{Shared dict case record:} rejected for the reasons in the table above.
+\item \textbf{Event-driven flow with queues (Integration lecture, Use Case 4):} the right shape at volume, but it adds a broker and asynchronous handling that the lab does not score. The typed messages here are the events such a flow would carry, so a queue could be added behind the orchestrator later.
+\end{itemize}
+\clearpage
+\section{Agents and unit tests}
+Each agent is a typed function: one message in, one message out, with the model client injected. Unit tests use a hardcoded input and a scripted model (no network), follow Arrange-Act-Assert with one assertion per test, and cover success, malformed output and failure. Each agent's test file is followed by its passing run.
+
+\evidence{2a}{Intake agent: unit test code (\texttt{tests/unit/agents/test\_intake.py}).}
+\begin{lstlisting}[style=py]
+"""Intake agent with a hardcoded, known application and a scripted model."""
+
+import json
+from datetime import date
+
+import pytest
+
+from tests.fakes import ScriptedLLM
+from underwriting.agents.intake import intake_agent
+from underwriting.domain.errors import PermanentError, TransientError
+from underwriting.domain.models import CoverageType, DeclaredClaim, RawApplication
+
+APPLICATION = RawApplication(
+    application_id="APP-001",
+    submitted_text="I'm Priya Raman, born 12 April 1986. Home cover of $420,000 for 02139.",
+    form_fields={"national_id": "123-45-6789"},
+)
+
+EXTRACTION = {
+    "full_name": "Priya Raman",
+    "date_of_birth": "1986-04-12",
+    "national_id": "123-45-6789",
+    "coverage_type": "home",
+    "sum_insured_usd": 420000,
+    "property_postcode": "02139",
+    "declared_prior_claims": [{"year": 2021, "amount_usd": 3200, "description": "Burst pipe"}],
+    "missing_fields": [],
+}
+
+
+def _llm_returning(payload: dict[str, object]) -> ScriptedLLM:
+    return ScriptedLLM([json.dumps(payload)])
+
+
+# ---------- happy path ----------
+def test_intake_agent_known_application_returns_full_name() -> None:
+    assert intake_agent(APPLICATION, _llm_returning(EXTRACTION)).full_name == "Priya Raman"
+
+
+def test_intake_agent_known_application_parses_date_of_birth() -> None:
+    assert intake_agent(APPLICATION, _llm_returning(EXTRACTION)).date_of_birth == date(1986, 4, 12)
+
+
+def test_intake_agent_known_application_returns_coverage_type() -> None:
+    assert intake_agent(APPLICATION, _llm_returning(EXTRACTION)).coverage_type is CoverageType.HOME
+
+
+def test_intake_agent_known_application_parses_declared_claims() -> None:
+    profile = intake_agent(APPLICATION, _llm_returning(EXTRACTION))
+
+    assert profile.declared_prior_claims == (
+        DeclaredClaim(year=2021, amount_usd=3200, description="Burst pipe"),
+    )
+
+
+def test_intake_agent_application_id_comes_from_input_not_model() -> None:
+    llm = _llm_returning({**EXTRACTION, "application_id": "APP-999"})
+
+    assert intake_agent(APPLICATION, llm).application_id == "APP-001"
+
+
+# ---------- what is sent to the model ----------
+def test_intake_agent_sends_application_text_to_llm() -> None:
+    llm = _llm_returning(EXTRACTION)
+
+    intake_agent(APPLICATION, llm)
+
+    assert APPLICATION.submitted_text in llm.requests[0].user
+
+
+def test_intake_agent_sends_form_fields_to_llm() -> None:
+    llm = _llm_returning(EXTRACTION)
+
+    intake_agent(APPLICATION, llm)
+
+    assert "national_id: 123-45-6789" in llm.requests[0].user
+
+
+def test_intake_agent_passes_prompt_version_to_llm() -> None:
+    llm = _llm_returning(EXTRACTION)
+
+    intake_agent(APPLICATION, llm)
+
+    assert llm.requests[0].prompt_version == "intake_v1"
+
+
+def test_intake_agent_without_form_fields_says_none() -> None:
+    llm = _llm_returning(EXTRACTION)
+
+    intake_agent(APPLICATION.model_copy(update={"form_fields": {}}), llm)
+
+    assert "(none)" in llm.requests[0].user
+
+
+# ---------- failure paths ----------
+def test_intake_agent_model_reports_missing_field_raises_permanent_error() -> None:
+    llm = _llm_returning({**EXTRACTION, "missing_fields": ["date_of_birth"]})
+
+    with pytest.raises(PermanentError):
+        intake_agent(APPLICATION, llm)
+
+
+def test_intake_agent_malformed_json_raises_transient_error() -> None:
+    with pytest.raises(TransientError):
+        intake_agent(APPLICATION, ScriptedLLM(["{not json"]))
+
+
+def test_intake_agent_json_array_raises_transient_error() -> None:
+    with pytest.raises(TransientError):
+        intake_agent(APPLICATION, ScriptedLLM(["[]"]))
+
+
+def test_intake_agent_output_failing_validation_raises_transient_error() -> None:
+    llm = _llm_returning({**EXTRACTION, "sum_insured_usd": -5})
+
+    with pytest.raises(TransientError):
+        intake_agent(APPLICATION, llm)
+
+
+def test_intake_agent_propagates_llm_transient_error() -> None:
+    llm = ScriptedLLM([TransientError("APITimeoutError")])
+
+    with pytest.raises(TransientError):
+        intake_agent(APPLICATION, llm)
+\end{lstlisting}
+
+\begin{landscape}
+
+\evidence{2b}{Intake agent: unit tests passing.}
+\begin{center}
+\includegraphics[width=\linewidth,height=0.78\textheight,keepaspectratio]{02b_intake_tests_passing.png}
+\end{center}
+\end{landscape}
+
+\clearpage
+\evidence{2e}{Enrichment agent: unit test code (\texttt{tests/unit/agents/test\_enrichment.py}).}
+\begin{lstlisting}[style=py]
+"""Enrichment agent with known in-memory records and a scripted model."""
+
+import json
+from collections.abc import Mapping
+
+import pytest
+
+from tests.fakes import ExplodingPropertyData, ScriptedLLM
+from tests.samples import CLAIMS, CREDIT, MASKED_NATIONAL_ID, NATIONAL_ID, PROFILE, PROPERTY
+from underwriting.adapters.mock_sources import (
+    InMemoryClaimsHistory,
+    InMemoryCreditBureau,
+    InMemoryPropertyData,
+)
+from underwriting.agents.enrichment import enrichment_agent
+from underwriting.domain.errors import PermanentError, TransientError
+from underwriting.domain.models import ApplicantProfile, EnrichedCase
+
+NOTES = {
+    "risk_notes": ["Credit band A, no defaults.", "Brick house built 2004, not in a flood zone."],
+    "conflicts_with_declared": [],
+}
+
+CREDIT_BUREAU = InMemoryCreditBureau({NATIONAL_ID: CREDIT})
+CLAIMS_HISTORY = InMemoryClaimsHistory({NATIONAL_ID: CLAIMS})
+PROPERTY_DATA = InMemoryPropertyData({"02139": PROPERTY})
+
+
+def _enrich(llm: ScriptedLLM, profile: ApplicantProfile = PROFILE) -> EnrichedCase:
+    return enrichment_agent(profile, llm, CREDIT_BUREAU, CLAIMS_HISTORY, PROPERTY_DATA)
+
+
+def _llm_returning(payload: Mapping[str, object]) -> ScriptedLLM:
+    return ScriptedLLM([json.dumps(payload)])
+
+
+# ---------- happy path ----------
+def test_enrichment_agent_attaches_credit_report_from_bureau() -> None:
+    assert _enrich(_llm_returning(NOTES)).credit == CREDIT
+
+
+def test_enrichment_agent_attaches_claims_history() -> None:
+    assert _enrich(_llm_returning(NOTES)).claims_history == CLAIMS
+
+
+def test_enrichment_agent_attaches_property_report_for_postcode() -> None:
+    assert _enrich(_llm_returning(NOTES)).property_report == PROPERTY
+
+
+def test_enrichment_agent_keeps_profile_unchanged() -> None:
+    assert _enrich(_llm_returning(NOTES)).profile == PROFILE
+
+
+def test_enrichment_agent_returns_model_risk_notes() -> None:
+    assert _enrich(_llm_returning(NOTES)).risk_notes == tuple(NOTES["risk_notes"])
+
+
+def test_enrichment_agent_returns_model_conflicts() -> None:
+    llm = _llm_returning({**NOTES, "conflicts_with_declared": ["2022 fire claim not declared"]})
+
+    assert _enrich(llm).conflicts_with_declared == ("2022 fire claim not declared",)
+
+
+def test_enrichment_agent_records_cannot_be_overridden_by_model() -> None:
+    llm = _llm_returning({**NOTES, "credit": {"credit_band": "E", "defaults_last_5_years": 9}})
+
+    assert _enrich(llm).credit == CREDIT
+
+
+# ---------- what is sent to the model ----------
+def test_enrichment_agent_masks_national_id_in_prompt() -> None:
+    llm = _llm_returning(NOTES)
+
+    _enrich(llm)
+
+    assert NATIONAL_ID not in llm.requests[0].user
+
+
+def test_enrichment_agent_sends_masked_national_id_in_prompt() -> None:
+    llm = _llm_returning(NOTES)
+
+    _enrich(llm)
+
+    assert MASKED_NATIONAL_ID in llm.requests[0].user
+
+
+def test_enrichment_agent_sends_retrieved_credit_band_to_llm() -> None:
+    llm = _llm_returning(NOTES)
+
+    _enrich(llm)
+
+    assert '"credit_band":"A"' in llm.requests[0].user
+
+
+def test_enrichment_agent_passes_prompt_version_to_llm() -> None:
+    llm = _llm_returning(NOTES)
+
+    _enrich(llm)
+
+    assert llm.requests[0].prompt_version == "enrichment_v1"
+
+
+# ---------- no postcode ----------
+def test_enrichment_agent_without_postcode_has_no_property_report() -> None:
+    profile = PROFILE.model_copy(update={"property_postcode": None})
+
+    assert _enrich(_llm_returning(NOTES), profile).property_report is None
+
+
+def test_enrichment_agent_without_postcode_skips_property_lookup() -> None:
+    profile = PROFILE.model_copy(update={"property_postcode": None})
+
+    enrichment_agent(  # raises if property data is called
+        profile, _llm_returning(NOTES), CREDIT_BUREAU, CLAIMS_HISTORY, ExplodingPropertyData()
+    )
+
+
+# ---------- failure paths ----------
+def test_enrichment_agent_unknown_applicant_raises_permanent_error() -> None:
+    profile = PROFILE.model_copy(update={"national_id": "000-00-0000"})
+
+    with pytest.raises(PermanentError):
+        _enrich(_llm_returning(NOTES), profile)
+
+
+def test_enrichment_agent_malformed_json_raises_transient_error() -> None:
+    with pytest.raises(TransientError):
+        _enrich(ScriptedLLM(["{not json"]))
+
+
+def test_enrichment_agent_output_failing_validation_raises_transient_error() -> None:
+    with pytest.raises(TransientError):
+        _enrich(_llm_returning({**NOTES, "risk_notes": "not a list"}))
+
+
+def test_enrichment_agent_propagates_llm_transient_error() -> None:
+    with pytest.raises(TransientError):
+        _enrich(ScriptedLLM([TransientError("APITimeoutError")]))
+\end{lstlisting}
+
+\begin{landscape}
+
+\evidence{2f}{Enrichment agent: 17 unit tests passing.}
+\begin{center}
+\includegraphics[width=\linewidth,height=0.78\textheight,keepaspectratio]{02f.png}
+\end{center}
+\end{landscape}
+
+\clearpage
+\evidence{2g}{Risk scoring agent: unit test code (\texttt{tests/unit/agents/test\_risk\_scoring.py}).}
+\begin{lstlisting}[style=py]
+"""Risk scoring agent with a known enriched case and a scripted model."""
+
+import json
+from collections.abc import Mapping
+
+import pytest
+
+from tests.fakes import ScriptedLLM
+from tests.samples import CASE, MASKED_NATIONAL_ID, NATIONAL_ID
+from underwriting.agents.risk_scoring import risk_scoring_agent
+from underwriting.domain.errors import TransientError
+
+SCORE = {
+    "risk_score": 0.15,
+    "risk_factors": ["prior_claim"],
+    "rationale": "One small declared claim, strong credit and no flood exposure.",
+}
+
+
+def _llm_returning(payload: Mapping[str, object]) -> ScriptedLLM:
+    return ScriptedLLM([json.dumps(payload)])
+
+
+# ---------- happy path ----------
+def test_risk_scoring_agent_returns_model_score() -> None:
+    assert risk_scoring_agent(CASE, _llm_returning(SCORE)).risk_score == 0.15
+
+
+def test_risk_scoring_agent_returns_risk_factors() -> None:
+    assert risk_scoring_agent(CASE, _llm_returning(SCORE)).risk_factors == ("prior_claim",)
+
+
+def test_risk_scoring_agent_returns_rationale() -> None:
+    assert risk_scoring_agent(CASE, _llm_returning(SCORE)).rationale == SCORE["rationale"]
+
+
+def test_risk_scoring_agent_application_id_comes_from_case_not_model() -> None:
+    llm = _llm_returning({**SCORE, "application_id": "APP-999"})
+
+    assert risk_scoring_agent(CASE, llm).application_id == "APP-001"
+
+
+@pytest.mark.parametrize("score", [0.0, 1.0], ids=["lowest", "highest"])
+def test_risk_scoring_agent_accepts_score_at_bounds(score: float) -> None:
+    assert (
+        risk_scoring_agent(CASE, _llm_returning({**SCORE, "risk_score": score})).risk_score == score
+    )
+
+
+# ---------- what is sent to the model ----------
+def test_risk_scoring_agent_masks_national_id_in_prompt() -> None:
+    llm = _llm_returning(SCORE)
+
+    risk_scoring_agent(CASE, llm)
+
+    assert NATIONAL_ID not in llm.requests[0].user
+
+
+def test_risk_scoring_agent_sends_masked_national_id_in_prompt() -> None:
+    llm = _llm_returning(SCORE)
+
+    risk_scoring_agent(CASE, llm)
+
+    assert MASKED_NATIONAL_ID in llm.requests[0].user
+
+
+def test_risk_scoring_agent_sends_enrichment_notes_to_llm() -> None:
+    llm = _llm_returning(SCORE)
+
+    risk_scoring_agent(CASE, llm)
+
+    assert CASE.risk_notes[0] in llm.requests[0].user
+
+
+def test_risk_scoring_agent_passes_prompt_version_to_llm() -> None:
+    llm = _llm_returning(SCORE)
+
+    risk_scoring_agent(CASE, llm)
+
+    assert llm.requests[0].prompt_version == "risk_scoring_v1"
+
+
+# ---------- failure paths ----------
+@pytest.mark.parametrize("score", [-0.1, 1.5], ids=["below_zero", "above_one"])
+def test_risk_scoring_agent_score_out_of_range_raises_transient_error(score: float) -> None:
+    with pytest.raises(TransientError):
+        risk_scoring_agent(CASE, _llm_returning({**SCORE, "risk_score": score}))
+
+
+def test_risk_scoring_agent_missing_rationale_raises_transient_error() -> None:
+    llm = _llm_returning({"risk_score": 0.2, "risk_factors": []})
+
+    with pytest.raises(TransientError):
+        risk_scoring_agent(CASE, llm)
+
+
+def test_risk_scoring_agent_malformed_json_raises_transient_error() -> None:
+    with pytest.raises(TransientError):
+        risk_scoring_agent(CASE, ScriptedLLM(["score: high"]))
+
+
+def test_risk_scoring_agent_propagates_llm_transient_error() -> None:
+    with pytest.raises(TransientError):
+        risk_scoring_agent(CASE, ScriptedLLM([TransientError("RateLimitError")]))
+\end{lstlisting}
+
+\begin{landscape}
+
+\evidence{2h}{Risk scoring agent: unit tests passing.}
+\begin{center}
+\includegraphics[width=\linewidth,height=0.78\textheight,keepaspectratio]{02h.png}
+\end{center}
+\end{landscape}
+
+\clearpage
+\evidence{2i}{Recommendation agent: unit test code (\texttt{tests/unit/agents/test\_recommendation.py}), including the policy guard.}
+\begin{lstlisting}[style=py]
+"""Recommendation agent with known assessments, a scripted model and the policy guard."""
+
+import json
+from collections.abc import Mapping
+
+import pytest
+
+from tests.fakes import ScriptedLLM
+from tests.samples import ASSESSMENT, CASE, NATIONAL_ID
+from underwriting.agents.recommendation import recommendation_agent
+from underwriting.domain.errors import TransientError
+from underwriting.domain.models import Decision, RiskAssessment
+
+APPROVAL = {"decision": "approve", "rationale": "Low score, strong credit, clean property."}
+
+
+def _llm_returning(payload: Mapping[str, object]) -> ScriptedLLM:
+    return ScriptedLLM([json.dumps(payload)])
+
+
+def _assessment_scoring(score: float) -> RiskAssessment:
+    return ASSESSMENT.model_copy(update={"risk_score": score})
+
+
+# ---------- happy path ----------
+def test_recommendation_agent_low_score_approval_is_returned() -> None:
+    result = recommendation_agent(ASSESSMENT, CASE, _llm_returning(APPROVAL))
+
+    assert result.decision is Decision.APPROVE
+
+
+def test_recommendation_agent_returns_rationale() -> None:
+    result = recommendation_agent(ASSESSMENT, CASE, _llm_returning(APPROVAL))
+
+    assert result.rationale == APPROVAL["rationale"]
+
+
+def test_recommendation_agent_application_id_comes_from_assessment() -> None:
+    llm = _llm_returning({**APPROVAL, "application_id": "APP-999"})
+
+    assert recommendation_agent(ASSESSMENT, CASE, llm).application_id == "APP-001"
+
+
+def test_recommendation_agent_high_score_denial_is_returned() -> None:
+    llm = _llm_returning({"decision": "deny", "rationale": "Three flood claims."})
+
+    assert recommendation_agent(_assessment_scoring(0.9), CASE, llm).decision is Decision.DENY
+
+
+@pytest.mark.parametrize("score", [0.1, 0.55, 0.9], ids=["low", "middle", "high"])
+def test_recommendation_agent_referral_is_allowed_at_any_score(score: float) -> None:
+    llm = _llm_returning({"decision": "refer_to_human", "rationale": "Needs a human."})
+
+    result = recommendation_agent(_assessment_scoring(score), CASE, llm)
+
+    assert result.decision is Decision.REFER_TO_HUMAN
+
+
+# ---------- what is sent to the model ----------
+def test_recommendation_agent_sends_risk_score_to_llm() -> None:
+    llm = _llm_returning(APPROVAL)
+
+    recommendation_agent(ASSESSMENT, CASE, llm)
+
+    assert '"risk_score":0.15' in llm.requests[0].user
+
+
+def test_recommendation_agent_masks_national_id_in_prompt() -> None:
+    llm = _llm_returning(APPROVAL)
+
+    recommendation_agent(ASSESSMENT, CASE, llm)
+
+    assert NATIONAL_ID not in llm.requests[0].user
+
+
+def test_recommendation_agent_passes_prompt_version_to_llm() -> None:
+    llm = _llm_returning(APPROVAL)
+
+    recommendation_agent(ASSESSMENT, CASE, llm)
+
+    assert llm.requests[0].prompt_version == "recommendation_v1"
+
+
+# ---------- policy guard ----------
+def test_recommendation_agent_approval_of_high_score_raises_transient_error() -> None:
+    with pytest.raises(TransientError):
+        recommendation_agent(_assessment_scoring(0.9), CASE, _llm_returning(APPROVAL))
+
+
+def test_recommendation_agent_denial_of_low_score_raises_transient_error() -> None:
+    llm = _llm_returning({"decision": "deny", "rationale": "No reason."})
+
+    with pytest.raises(TransientError):
+        recommendation_agent(ASSESSMENT, CASE, llm)
+
+
+def test_recommendation_agent_approval_of_middle_score_raises_transient_error() -> None:
+    with pytest.raises(TransientError):
+        recommendation_agent(_assessment_scoring(0.55), CASE, _llm_returning(APPROVAL))
+
+
+# ---------- failure paths ----------
+def test_recommendation_agent_unknown_decision_raises_transient_error() -> None:
+    llm = _llm_returning({"decision": "maybe", "rationale": "Unsure."})
+
+    with pytest.raises(TransientError):
+        recommendation_agent(ASSESSMENT, CASE, llm)
+
+
+def test_recommendation_agent_malformed_json_raises_transient_error() -> None:
+    with pytest.raises(TransientError):
+        recommendation_agent(ASSESSMENT, CASE, ScriptedLLM(["approve"]))
+
+
+def test_recommendation_agent_propagates_llm_transient_error() -> None:
+    with pytest.raises(TransientError):
+        recommendation_agent(ASSESSMENT, CASE, ScriptedLLM([TransientError("APITimeoutError")]))
+\end{lstlisting}
+
+\begin{landscape}
+
+\evidence{2j}{Recommendation agent: unit tests passing.}
+\begin{center}
+\includegraphics[width=\linewidth,height=0.78\textheight,keepaspectratio]{02j.png}
+\end{center}
+\end{landscape}
+
+\begin{landscape}
+\evidence{2c}{Intake agent against the real model: \texttt{uw run --step intake data/applications/app\_001\_low\_risk.json}. The national ID is masked; tokens and cost are reported per call.}
+\begin{center}\includegraphics[width=\linewidth,height=0.33\textheight,keepaspectratio]{02c_intake_real_run.png}\end{center}
+\evidence{2d}{Intake eval against the real model passing.}
+\begin{center}\includegraphics[width=\linewidth,height=0.22\textheight,keepaspectratio]{02d_intake_eval_passing.png}\end{center}
+\end{landscape}
+
+\begin{landscape}
+
+\evidence{2k}{All four agents evaluated against the real model: \texttt{pytest -m slow -v tests/eval} (10 passed). These paid tests are deselected in CI.}
+\begin{center}
+\includegraphics[width=\linewidth,height=0.78\textheight,keepaspectratio]{02k.png}
+\end{center}
+\end{landscape}
+
+\clearpage
+\section{Pipeline wiring}
+The orchestrator is the only code that moves a message between agents, in a fixed order. Handoffs are frozen Pydantic models, so an agent cannot read or change anything it was not given (ADR-0001).
+
+\evidence{3a}{Orchestrator (\texttt{src/underwriting/pipeline/orchestrator.py}, as of milestone M4; M7 adds retry, shown in section 7).}
+\begin{lstlisting}[style=py]
+"""Code-controlled orchestration: the fixed order of agents, each call traced.
+
+``run_case`` runs all four agents in order. The orchestrator passes each agent's
+output to the next as a frozen message (ADR-0001) and wraps every call in a tracer
+span; agents know nothing of either.
+"""
+
+from dataclasses import dataclass
+
+from underwriting.agents.enrichment import enrichment_agent
+from underwriting.agents.intake import intake_agent
+from underwriting.agents.recommendation import recommendation_agent
+from underwriting.agents.risk_scoring import risk_scoring_agent
+from underwriting.domain.models import (
+    ApplicantProfile,
+    CaseResult,
+    EnrichedCase,
+    RawApplication,
+    Recommendation,
+    RiskAssessment,
+)
+from underwriting.observability.summaries import (
+    summarise_application,
+    summarise_assessment,
+    summarise_enriched_case,
+    summarise_profile,
+    summarise_recommendation,
+)
+from underwriting.observability.tracer import Tracer
+from underwriting.ports import ClaimsHistory, CreditBureau, LLMClient, PropertyData
+
+
+@dataclass(frozen=True, slots=True)
+class PipelineDeps:
+    """Every external dependency the pipeline needs, injected as ports."""
+
+    llm: LLMClient
+    credit_bureau: CreditBureau
+    claims_history: ClaimsHistory
+    property_data: PropertyData
+
+
+def run_intake(application: RawApplication, deps: PipelineDeps, tracer: Tracer) -> ApplicantProfile:
+    return tracer.span(
+        step="intake",
+        agent="intake_agent",
+        llm=deps.llm,
+        run=lambda llm: intake_agent(application, llm),
+        input_summary={"source": "applicant", **summarise_application(application)},
+        summarise=summarise_profile,
+    )
+
+
+def run_enrichment(profile: ApplicantProfile, deps: PipelineDeps, tracer: Tracer) -> EnrichedCase:
+    return tracer.span(
+        step="enrichment",
+        agent="enrichment_agent",
+        llm=deps.llm,
+        run=lambda llm: enrichment_agent(
+            profile, llm, deps.credit_bureau, deps.claims_history, deps.property_data
+        ),
+        input_summary={"source": "intake_agent", **summarise_profile(profile)},
+        summarise=summarise_enriched_case,
+    )
+
+
+def run_risk_scoring(case: EnrichedCase, deps: PipelineDeps, tracer: Tracer) -> RiskAssessment:
+    return tracer.span(
+        step="risk_scoring",
+        agent="risk_scoring_agent",
+        llm=deps.llm,
+        run=lambda llm: risk_scoring_agent(case, llm),
+        input_summary={"source": "enrichment_agent", **summarise_enriched_case(case)},
+        summarise=summarise_assessment,
+    )
+
+
+def run_recommendation(
+    assessment: RiskAssessment, case: EnrichedCase, deps: PipelineDeps, tracer: Tracer
+) -> Recommendation:
+    return tracer.span(
+        step="recommendation",
+        agent="recommendation_agent",
+        llm=deps.llm,
+        run=lambda llm: recommendation_agent(assessment, case, llm),
+        input_summary={"source": "risk_scoring_agent", **summarise_assessment(assessment)},
+        summarise=summarise_recommendation,
+    )
+
+
+def run_intake_and_enrichment(
+    application: RawApplication, deps: PipelineDeps, tracer: Tracer
+) -> EnrichedCase:
+    """Intake, then enrichment on intake's output. Errors propagate (retry comes in M7)."""
+    profile = run_intake(application, deps, tracer)
+    return run_enrichment(profile, deps, tracer)
+
+
+def run_case(application: RawApplication, deps: PipelineDeps, tracer: Tracer) -> CaseResult:
+    """Run all four agents in order and return the case outcome.
+
+    Each local variable below is this case's short-term memory (ADR-0001): it is
+    created here, handed forward as a frozen message and discarded on return, so
+    nothing can carry over into the next case. Errors propagate for now; M7 turns
+    them into a retry and then an escalation.
+    """
+    case = run_intake_and_enrichment(application, deps, tracer)
+    assessment = run_risk_scoring(case, deps, tracer)
+    recommendation = run_recommendation(assessment, case, deps, tracer)
+    return CaseResult(
+        application_id=application.application_id,
+        decision=recommendation.decision,
+        recommendation=recommendation,
+    )
+\end{lstlisting}
+
+\clearpage
+\evidence{3b}{Typed handoff messages (\texttt{src/underwriting/domain/models.py}).}
+\begin{lstlisting}[style=py]
+"""Typed handoff messages between the four agents.
+
+ADR-0001 chooses explicit message passing: each agent receives one frozen message
+and returns the next. Freezing (``frozen=True``) means no agent can mutate what it
+was handed, and ``extra="forbid"`` means a message cannot silently carry fields its
+type does not declare. Together they enforce the agent boundaries the State and
+Memory lecture warns about (stale data, context bleed).
+"""
+
+from __future__ import annotations
+
+from datetime import date
+from enum import StrEnum
+from typing import Self
+
+from pydantic import BaseModel, ConfigDict, Field, model_validator
+
+
+class _Message(BaseModel):
+    """Base for every handoff: immutable and closed to undeclared fields."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+
+class CoverageType(StrEnum):
+    HOME = "home"
+    AUTO = "auto"
+    LIFE = "life"
+
+
+class Decision(StrEnum):
+    APPROVE = "approve"
+    DENY = "deny"
+    REFER_TO_HUMAN = "refer_to_human"
+
+
+# ---------- intake ----------
+class RawApplication(_Message):
+    """What the applicant submitted, before any interpretation."""
+
+    application_id: str = Field(min_length=1)
+    submitted_text: str = Field(min_length=1)
+    form_fields: dict[str, str] = Field(default_factory=dict)
+
+
+class DeclaredClaim(_Message):
+    year: int = Field(ge=1900, le=2100)
+    amount_usd: float = Field(ge=0)
+    description: str = Field(min_length=1)
+
+
+class ApplicantProfile(_Message):
+    """Intake output: normalised, validated applicant data."""
+
+    application_id: str = Field(min_length=1)
+    full_name: str = Field(min_length=1)
+    date_of_birth: date
+    national_id: str = Field(min_length=4)
+    coverage_type: CoverageType
+    sum_insured_usd: float = Field(gt=0)
+    property_postcode: str | None = None
+    declared_prior_claims: tuple[DeclaredClaim, ...] = ()
+
+
+# ---------- enrichment ----------
+class CreditReport(_Message):
+    credit_band: str = Field(pattern=r"^[A-E]$")
+    defaults_last_5_years: int = Field(ge=0)
+
+
+class ClaimRecord(_Message):
+    year: int = Field(ge=1900, le=2100)
+    amount_usd: float = Field(ge=0)
+    cause: str = Field(min_length=1)
+
+
+class PropertyReport(_Message):
+    in_flood_zone: bool
+    year_built: int = Field(ge=1600, le=2100)
+    construction: str = Field(min_length=1)
+
+
+class EnrichedCase(_Message):
+    """Enrichment output: the profile plus external facts and what the model made of them."""
+
+    profile: ApplicantProfile
+    credit: CreditReport
+    claims_history: tuple[ClaimRecord, ...] = ()
+    property_report: PropertyReport | None = None
+    risk_notes: tuple[str, ...] = ()
+    conflicts_with_declared: tuple[str, ...] = ()
+
+
+# ---------- risk scoring ----------
+class RiskAssessment(_Message):
+    application_id: str = Field(min_length=1)
+    risk_score: float = Field(ge=0.0, le=1.0)
+    risk_factors: tuple[str, ...] = ()
+    rationale: str = Field(min_length=1)
+
+
+# ---------- recommendation ----------
+class Recommendation(_Message):
+    application_id: str = Field(min_length=1)
+    decision: Decision
+    rationale: str = Field(min_length=1)
+
+
+# ---------- outcome ----------
+class Escalation(_Message):
+    """A step that could not complete. Its presence means no score was produced."""
+
+    step: str = Field(min_length=1)
+    attempts: int = Field(ge=1)
+    error: str = Field(min_length=1)
+
+
+class CaseResult(_Message):
+    """Final outcome of one case: either a recommendation or an escalation, never both.
+
+    This invariant is what makes "no silent wrong answer"
+    structural: an escalated case cannot carry a decision other than refer.
+    """
+
+    application_id: str = Field(min_length=1)
+    decision: Decision
+    recommendation: Recommendation | None = None
+    escalation: Escalation | None = None
+
+    @model_validator(mode="after")
+    def _exactly_one_outcome(self) -> Self:
+        if (self.recommendation is None) == (self.escalation is None):
+            raise ValueError("CaseResult needs exactly one of recommendation or escalation")
+        if self.escalation is not None and self.decision is not Decision.REFER_TO_HUMAN:
+            raise ValueError("an escalated case must be referred to a human")
+        if self.recommendation is not None and self.decision is not self.recommendation.decision:
+            raise ValueError("decision must match the recommendation's decision")
+        return self
+\end{lstlisting}
+
+\begin{landscape}
+
+\evidence{3c}{Integration tests: all four agents through the real orchestrator and tracer with a scripted model. Covers span order, each handoff, every trace event's required fields, and context bleed between two cases (36 passed).}
+\begin{center}
+\includegraphics[width=\linewidth,height=0.78\textheight,keepaspectratio]{03c.png}
+\end{center}
+\end{landscape}
+
+\begin{landscape}
+
+\evidence{3d}{Full pipeline run on the real model. Command (cut off in the screenshot): \texttt{uw run --show-trace data/applications/app\_001\_low\_risk.json}}
+\begin{center}
+\includegraphics[width=\linewidth,height=0.78\textheight,keepaspectratio]{03d.png}
+\end{center}
+\end{landscape}
+
+\clearpage
+\section{Tracing}
+Every agent attempt emits one trace event with the agent, a masked input summary, the output, duration in ms and token counts (plus trace ID, attempt, status, cost, model and prompt version). Events are appended to \texttt{traces/<case\_id>.jsonl} and can be rendered as a table with \texttt{--show-trace}. Agents contain no tracing code.
+
+\evidence{4a}{Tracer (\texttt{src/underwriting/observability/tracer.py}).}
+\begin{lstlisting}[style=py]
+"""Wraps each agent call in a trace span, so agents contain no tracing code.
+
+One ``Tracer`` exists per case (created fresh by the caller, never shared), which
+keeps span numbering and collected events scoped to that case.
+"""
+
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass
+from datetime import datetime
+from typing import Any
+
+from underwriting.observability.pricing import call_cost_usd
+from underwriting.observability.trace_event import TokenUsage, TraceEvent, TraceStatus
+from underwriting.observability.usage import UsageRecorder
+from underwriting.ports import Clock, LLMClient, TraceSink
+
+
+@dataclass(frozen=True, slots=True)
+class _OpenSpan:
+    """What is known when an attempt starts; closed into a ``TraceEvent`` when it ends."""
+
+    step: str
+    agent: str
+    attempt: int
+    input_summary: dict[str, Any]
+    recorder: UsageRecorder
+    started_at: datetime
+    start_ms: float
+
+
+class Tracer:
+    def __init__(self, sink: TraceSink, clock: Clock, trace_id: str, case_id: str) -> None:
+        self._sink = sink
+        self._clock = clock
+        self._trace_id = trace_id
+        self._case_id = case_id
+        self._events: list[TraceEvent] = []
+
+    @property
+    def trace_id(self) -> str:
+        return self._trace_id
+
+    @property
+    def events(self) -> tuple[TraceEvent, ...]:
+        return tuple(self._events)
+
+    def span[T](
+        self,
+        *,
+        step: str,
+        agent: str,
+        llm: LLMClient,
+        run: Callable[[LLMClient], T],
+        input_summary: Mapping[str, Any],
+        summarise: Callable[[T], dict[str, Any]],
+        attempt: int = 1,
+    ) -> T:
+        """Run one agent attempt and emit exactly one event for it, whatever happens.
+
+        ``run`` receives a recording wrapper around ``llm`` so the span sees every
+        model call the agent makes, including calls whose output later failed
+        validation (their tokens were still paid for). An exception is recorded as
+        a ``failed`` event and then re-raised unchanged: tracing never swallows it.
+        """
+        span = _OpenSpan(
+            step=step,
+            agent=agent,
+            attempt=attempt,
+            input_summary=dict(input_summary),
+            recorder=UsageRecorder(llm),
+            started_at=self._clock.now(),
+            start_ms=self._clock.monotonic_ms(),
+        )
+        try:
+            result = run(span.recorder)
+        except Exception as error:
+            self._close(span, TraceStatus.FAILED, None, f"{type(error).__name__}: {error}")
+            raise
+        self._close(span, TraceStatus.OK, summarise(result), None)
+        return result
+
+    def _close(
+        self,
+        span: _OpenSpan,
+        status: TraceStatus,
+        output: dict[str, Any] | None,
+        error: str | None,
+    ) -> None:
+        responses = span.recorder.responses
+        requests = span.recorder.requests
+        event = TraceEvent(
+            trace_id=self._trace_id,
+            case_id=self._case_id,
+            span_id=f"{len(self._events) + 1:02d}",
+            step=span.step,
+            agent=span.agent,
+            attempt=span.attempt,
+            status=status,
+            input=span.input_summary,
+            output=output,
+            duration_ms=round(self._clock.monotonic_ms() - span.start_ms, 1),
+            tokens=TokenUsage.of(
+                sum(response.input_tokens for response in responses),
+                sum(response.output_tokens for response in responses),
+            ),
+            cost_usd=round(
+                sum(call_cost_usd(r.model, r.input_tokens, r.output_tokens) for r in responses),
+                6,
+            ),
+            model=responses[-1].model if responses else None,
+            prompt_version=requests[-1].prompt_version if requests else None,
+            error=error,
+            timestamp=span.started_at,
+        )
+        self._events.append(event)
+        self._sink.emit(event)
+\end{lstlisting}
+
+\clearpage
+\evidence{4b}{Trace event schema (\texttt{src/underwriting/observability/trace\_event.py}): the required fields cannot be omitted.}
+\begin{lstlisting}[style=py]
+"""The trace event schema: one event per agent attempt (plan: tracing and logging).
+
+Agent, input, output, duration and tokens are needed on every step. They
+are required fields here, so an event missing one cannot be built at all. A failed
+attempt still carries ``output=None`` and explicit token counts (zero when the
+model was never reached), never an omitted field.
+"""
+
+from __future__ import annotations
+
+from datetime import datetime
+from enum import StrEnum
+from typing import Any, Self
+
+from pydantic import BaseModel, ConfigDict, Field, model_validator
+
+
+class TraceStatus(StrEnum):
+    OK = "ok"
+    FAILED = "failed"
+
+
+class TokenUsage(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    input: int = Field(ge=0)
+    output: int = Field(ge=0)
+    total: int = Field(ge=0)
+
+    @model_validator(mode="after")
+    def _total_is_sum(self) -> Self:
+        if self.total != self.input + self.output:
+            raise ValueError("total must equal input + output")
+        return self
+
+    @classmethod
+    def of(cls, input_tokens: int, output_tokens: int) -> TokenUsage:
+        return cls(input=input_tokens, output=output_tokens, total=input_tokens + output_tokens)
+
+
+class TraceEvent(BaseModel):
+    """One attempt of one agent within one case, in the lecture's trace format."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    trace_id: str = Field(min_length=1)
+    case_id: str = Field(min_length=1)
+    span_id: str = Field(min_length=1)
+    step: str = Field(min_length=1)
+    agent: str = Field(min_length=1)
+    attempt: int = Field(ge=1)
+    status: TraceStatus
+    input: dict[str, Any]
+    output: dict[str, Any] | None
+    duration_ms: float = Field(ge=0)
+    tokens: TokenUsage
+    cost_usd: float = Field(ge=0)
+    model: str | None
+    prompt_version: str | None
+    error: str | None
+    timestamp: datetime
+\end{lstlisting}
+
+\begin{landscape}
+
+\evidence{4c}{Tracer and trace event unit tests passing (29 passed).}
+\begin{center}
+\includegraphics[width=\linewidth,height=0.78\textheight,keepaspectratio]{04c.png}
+\end{center}
+\end{landscape}
+
+\begin{landscape}
+
+\evidence{4d}{Intake-to-enrichment integration tests passing, including a failed span (12 passed).}
+\begin{center}
+\includegraphics[width=\linewidth,height=0.5\textheight,keepaspectratio]{04d.png}
+\end{center}
+\end{landscape}
+
+\begin{landscape}
+
+\evidence{4e}{Traced run of the first two agents. Command (cut off in the screenshot): \texttt{uw run --step enrichment --show-trace data/applications/app\_001\_low\_risk.json}}
+\begin{center}
+\includegraphics[width=\linewidth,height=0.78\textheight,keepaspectratio]{04e.png}
+\end{center}
+\end{landscape}
+
+\clearpage
+\begin{landscape}
+\clearpage
+\section{Traces for three applications}
+Three mock applications, one per outcome, run end to end on the real model. Each run's events are committed in \texttt{traces/APP-001.jsonl}, \texttt{APP-002.jsonl} and \texttt{APP-003.jsonl}. Each screenshot shows the case result followed by the rendered trace.
+
+\evidence{5a}{APP-001, low risk: approve (risk score 0.1).}
+\begin{center}
+\includegraphics[width=\linewidth,height=0.6\textheight,keepaspectratio]{5a.png}
+\end{center}
+\end{landscape}
+
+\begin{landscape}
+
+\evidence{5b}{APP-002, high risk (flood zone, undeclared claims, poor credit): deny (risk score 0.95).}
+\begin{center}
+\includegraphics[width=\linewidth,height=0.78\textheight,keepaspectratio]{5b.png}
+\end{center}
+\end{landscape}
+
+\begin{landscape}
+
+\evidence{5c}{APP-003, borderline (one declared fire claim, credit band C): refer to a human (risk score 0.5).}
+\begin{center}
+\includegraphics[width=\linewidth,height=0.78\textheight,keepaspectratio]{5c.png}
+\end{center}
+\end{landscape}
+
+\clearpage
+\section{Cost and latency}
+\texttt{uw report traces} reads the committed traces and reports cost and latency per agent and per case. The written analysis that follows is reproduced from \texttt{docs/cost-latency.md}.
+
+\evidence{6a}{Output of \texttt{uw report traces}.}
+\begin{center}\includegraphics[width=\linewidth,height=0.4\textheight,keepaspectratio]{06a.png}\end{center}
+\subsection*{Cost and latency analysis}
+Every figure comes from the three committed traces in \texttt{traces/} (real runs on Claude Opus 5.5, effort \texttt{low}), produced by:
+
+\begin{lstlisting}[style=plain]
+uw report traces
+\end{lstlisting}
+
+Prices are Anthropic's published rates: Claude Opus 5.5 costs \$4 per million input tokens and \$20 per million output tokens; Claude Haiku 5.5 costs \$0.10 and \$0.50 (for prompts up to 100K tokens). The Message Batches API bills at 50\% of these rates. Thinking tokens are billed as output and are included in the output counts.
+
+\subsection*{Measured figures}
+\subsubsection*{Per agent (mean of 3 calls)}
+\begin{center}\small
+\begin{tabularx}{\linewidth}{@{}>{\raggedright\arraybackslash}X >{\raggedright\arraybackslash}X >{\raggedright\arraybackslash}X >{\raggedright\arraybackslash}X >{\raggedright\arraybackslash}X >{\raggedright\arraybackslash}X@{}}
+\toprule
+\textbf{Agent} & \textbf{Input tokens} & \textbf{Output tokens} & \textbf{Cost} & \textbf{Latency} & \textbf{Share of time} \\
+\midrule
+intake & 1,081 & 112 & \$0.0066 & 2.1 s & 20\% \\
+enrichment & 765 & 229 & \$0.0076 & 2.9 s & 27\% \\
+risk scoring & 1,094 & 191 & \$0.0082 & 2.9 s & 27\% \\
+recommendation & 1,176 & 187 & \$0.0084 & 2.9 s & 27\% \\
+\bottomrule
+\end{tabularx}
+
+\end{center}
+\subsubsection*{Per case}
+\begin{center}\small
+\begin{tabularx}{\linewidth}{@{}>{\raggedright\arraybackslash}X >{\raggedright\arraybackslash}X >{\raggedright\arraybackslash}X >{\raggedright\arraybackslash}X >{\raggedright\arraybackslash}X >{\raggedright\arraybackslash}X >{\raggedright\arraybackslash}X@{}}
+\toprule
+\textbf{Case} & \textbf{Decision} & \textbf{Latency} & \textbf{Input tokens} & \textbf{Output tokens} & \textbf{Cost (Opus 5.5)} & \textbf{Same tokens on Haiku 5.5} \\
+\midrule
+APP-001 & approve & 10.0 s & 3,698 & 518 & \$0.0252 & \$0.0006 \\
+APP-002 & deny & 11.6 s & 4,496 & 868 & \$0.0353 & \$0.0009 \\
+APP-003 & refer\_to\_human & 10.9 s & 4,153 & 773 & \$0.0321 & \$0.0008 \\
+\textbf{Mean} &  & \textbf{10.8 s} &  &  & \textbf{\$0.0309} & \textbf{\$0.0008} \\
+\bottomrule
+\end{tabularx}
+
+\end{center}
+\begin{itemize}
+\item \textbf{p95 latency} is 11.6 s. With three cases, nearest-rank p95 is the slowest case.
+\item The high-risk case costs the most because there is more to say: three claims and three conflicts make longer notes and rationales.
+\item \textbf{Where the money goes:} output tokens are about 15\% of tokens but about 47\% of cost, because output is priced 5 times higher than input.
+\item \textbf{Where the time goes:} latency is spread evenly. Each call takes 2 to 3 s, and no single agent is a bottleneck. Enrichment is marginally the slowest, at 2,918 ms against 2,905 ms for recommendation and 2,874 ms for risk scoring.
+\end{itemize}
+\subsection*{Against the budgets set in the plan}
+\begin{center}\small
+\begin{tabularx}{\linewidth}{@{}>{\raggedright\arraybackslash}X >{\raggedright\arraybackslash}X >{\raggedright\arraybackslash}X@{}}
+\toprule
+\textbf{Budget (set before building)} & \textbf{Measured} & \textbf{Result} \\
+\midrule
+At most \$0.05 per case on Opus 5.5 & \$0.031 mean, \$0.035 worst & Within budget \\
+At most 20 s per case & 10.8 s mean, 11.6 s worst & Within budget \\
+Plan estimate: \$0.037 per case & \$0.031 & 16\% under estimate (fewer output tokens than assumed) \\
+\bottomrule
+\end{tabularx}
+
+\end{center}
+At 10,000 cases per month:
+
+\begin{center}\small
+\begin{tabularx}{\linewidth}{@{}>{\raggedright\arraybackslash}X >{\raggedright\arraybackslash}X@{}}
+\toprule
+\textbf{Option} & \textbf{Monthly cost} \\
+\midrule
+Opus 5.5, standard API & \$308.56 \\
+Opus 5.5, Message Batches API (50\% off) & \$154.28 \\
+Haiku 5.5, if it used the same tokens & \$7.71 \\
+\bottomrule
+\end{tabularx}
+
+\end{center}
+\subsection*{Verdict: batch, not real-time}
+The plan wrote the decision rule before any run:
+
+\begin{itemize}
+\item \textbf{Real-time}, with an applicant waiting on a web form, is acceptable only if p95 total latency is 5 s or less.
+\item \textbf{Overnight batch} is acceptable if the monthly cost at 10,000 cases fits the budget.
+\end{itemize}
+Measured, \textbf{p95 is 11.6 s, more than twice the real-time limit, so the pipeline is not suitable for real time.} The monthly cost of \$309 is within the \$500 budget (and \$154 through the Batches API), \textbf{so it is suitable for batch.}
+
+The reason is structural. The four calls must run in sequence, because each agent needs the previous agent's output. The 10.8 s is four round trips of about 2.7 s each, and none of them can overlap. (The plan suggested running enrichment and risk scoring in parallel. That is not possible, because risk scoring reads enrichment's output.)
+
+\textbf{Recommendation:} run underwriting as an asynchronous batch job through the Message Batches API. That halves the cost to about \$0.015 per case, and a decision within hours is normal for underwriting. The applicant gets an instant "application received" response, which needs no model call. Cases referred to a human wait for an underwriter in any case, so faster model calls would not speed them up.
+
+\subsection*{If real time were required}
+These are options, none of them measured here. Each would need an eval before adoption.
+
+\begin{enumerate}
+\item \textbf{A smaller model for the simple steps.} Intake is extraction, and Haiku 5.5 would very likely handle it. Re-pricing the measured tokens on Haiku gives \$0.0008 per case instead of \$0.031, a 97\% saving. Its latency and quality on these prompts were not measured, and token counts would differ by model. Keep Opus 5.5 for risk scoring and recommendation until an eval shows Haiku matches it there.
+\item \textbf{Fast mode on Opus 5.5} generates output up to 2.5 times faster, at twice the price (\$8 / \$40 per million). Outputs here are short (about 190 tokens per call), so most of each call is fixed overhead, and fast mode would not get four sequential calls under 5 s.
+\item \textbf{Fewer calls.} Merging risk scoring and recommendation into one call removes about a quarter of the latency. It also weakens the separation the lab asks for, and it removes the policy guard's independent check of a separate scoring step.
+\end{enumerate}
+\subsection*{Caveats}
+\begin{itemize}
+\item Three cases is a small sample. The figures show the order of magnitude, not a production SLA. M7's failure runs will add retry cost: each retry is a full extra call, about \$0.008.
+\item Latency was measured from a laptop over the public internet and includes network time.
+\item The Haiku figures re-price Opus token counts. They are a cost comparison, not a measured Haiku run.
+\end{itemize}
+\clearpage
+\section{Failure handling: retry, then escalate}
+A transient failure (timeout, rate limit, invalid or policy-breaking output) is retried up to 3 attempts with backoff of 0.5 s then 1.0 s. If it still fails, or on any permanent failure, the case is referred to a human with the failed step recorded, and no later agent runs, so no score or decision is invented. \texttt{--inject-fault STEP=N} makes the first N model calls for a step fail, to demonstrate both paths.
+
+\evidence{7a}{Retry policy and loop (\texttt{src/underwriting/pipeline/retry.py}).}
+\begin{lstlisting}[style=py]
+"""Retry then escalate (plan: failure handling; Integration lecture, Use Case 5).
+
+A transient failure (timeout, rate limit, malformed or policy-breaking output) is
+retried with exponential backoff. A permanent failure, or a transient one that
+outlasts every attempt, becomes ``StepEscalatedError``: the orchestrator then refers the
+case to a human instead of guessing. Nothing here sleeps for real; the ``Sleeper``
+is injected, so tests take no time and can check the delays.
+"""
+
+from collections.abc import Callable
+from dataclasses import dataclass
+
+from underwriting.domain.errors import PermanentError, TransientError, UnderwritingError
+from underwriting.ports import Sleeper
+
+
+@dataclass(frozen=True, slots=True)
+class RetryPolicy:
+    """``max_attempts`` tries in total; the wait doubles after each failed try."""
+
+    max_attempts: int = 3
+    base_delay_seconds: float = 0.5
+
+    def __post_init__(self) -> None:
+        if self.max_attempts < 1:
+            raise ValueError("max_attempts must be at least 1")
+        if self.base_delay_seconds < 0:
+            raise ValueError("base_delay_seconds cannot be negative")
+
+    def delay_after(self, attempt: int) -> float:
+        """Seconds to wait after failed attempt ``attempt`` (1-based): 0.5, then 1.0, ..."""
+        return self.base_delay_seconds * 2.0 ** (attempt - 1)
+
+
+class StepEscalatedError(UnderwritingError):
+    """A step could not produce a valid result; the case must go to a human."""
+
+    def __init__(self, step: str, attempts: int, error: UnderwritingError) -> None:
+        self.step = step
+        self.attempts = attempts
+        self.permanent = isinstance(error, PermanentError)
+        self.error = f"{type(error).__name__}: {error}"
+        super().__init__(f"{step} escalated after {attempts} attempt(s): {self.error}")
+
+
+def call_with_retry[T](
+    attempt_once: Callable[[int, bool], T],
+    step: str,
+    policy: RetryPolicy,
+    sleeper: Sleeper,
+) -> T:
+    """Call ``attempt_once(attempt, retry_follows)`` until it succeeds or must escalate.
+
+    ``retry_follows`` tells the attempt whether a failure would be retried, so the
+    trace can mark it ``retry`` or ``failed``. A ``PermanentError`` is never retried.
+    """
+    for attempt in range(1, policy.max_attempts):
+        try:
+            return attempt_once(attempt, True)
+        except TransientError:
+            sleeper.sleep(policy.delay_after(attempt))
+        except PermanentError as error:
+            raise StepEscalatedError(step, attempt, error) from error
+    try:
+        return attempt_once(policy.max_attempts, False)
+    except UnderwritingError as error:
+        raise StepEscalatedError(step, policy.max_attempts, error) from error
+\end{lstlisting}
+
+\evidence{7b}{Escalation in the orchestrator: \texttt{run\_case} (\texttt{src/underwriting/pipeline/orchestrator.py}).}
+\begin{lstlisting}[style=py]
+def run_case(application: RawApplication, deps: PipelineDeps, tracer: Tracer) -> CaseResult:
+    """Run all four agents in order and return the case outcome. Never raises for a step failure.
+
+    Each local variable below is this case's short-term memory (ADR-0001): it is
+    created here, handed forward as a frozen message and discarded on return, so
+    nothing can carry over into the next case.
+
+    If any step escalates, the case is referred to a human at once: the later
+    agents are never called, so no risk score or decision is invented for a step
+    that failed (no silent wrong answer). The escalation is traced.
+    """
+    try:
+        case = run_intake_and_enrichment(application, deps, tracer)
+        assessment = run_risk_scoring(case, deps, tracer)
+        recommendation = run_recommendation(assessment, case, deps, tracer)
+    except StepEscalatedError as escalated:
+        tracer.record_escalation(escalated.step, escalated.attempts, escalated.error)
+        return CaseResult(
+            application_id=application.application_id,
+            decision=Decision.REFER_TO_HUMAN,
+            escalation=Escalation(
+                step=escalated.step, attempts=escalated.attempts, error=escalated.error
+            ),
+        )
+    return CaseResult(
+        application_id=application.application_id,
+        decision=recommendation.decision,
+        recommendation=recommendation,
+    )
+\end{lstlisting}
+
+\begin{landscape}
+
+\evidence{7c}{Retry then recovery: two injected timeouts on risk scoring (retry, retry), the third attempt succeeds and the case is approved.}
+\begin{center}
+\includegraphics[width=\linewidth,height=0.78\textheight,keepaspectratio]{07c.png}
+\end{center}
+\end{landscape}
+
+\begin{landscape}
+
+\evidence{7d}{Retry then escalation: three injected timeouts (retry, retry, failed), the orchestrator escalates, the case is referred to a human with the failed step recorded, recommendation is never called, and the exit code is 0.}
+\begin{center}
+\includegraphics[width=\linewidth,height=0.78\textheight,keepaspectratio]{07d.png}
+\end{center}
+\end{landscape}
+
+\begin{landscape}
+
+\evidence{7e}{Retry unit tests and end-to-end retry and escalation tests passing (36 passed).}
+\begin{center}
+\includegraphics[width=\linewidth,height=0.78\textheight,keepaspectratio]{07e.png}
+\end{center}
+\end{landscape}
+
+\clearpage
+\begin{landscape}
+\clearpage
+\section{Continuous integration}
+GitHub Actions runs on every push and pull request. No step calls a paid API.
+
+\evidence{8a}{Green run on \texttt{main} after the final merge: format check, lint, \texttt{mypy --strict}, 474 tests at 100\% coverage (gate 90\%), and \texttt{pip-audit}.}
+\begin{center}
+\includegraphics[width=\linewidth,height=0.62\textheight,keepaspectratio]{08a.png}
+\end{center}
+\end{landscape}
+
+\evidence{8b}{Workflow file (\texttt{.github/workflows/ci.yml}).}
+\begin{lstlisting}[style=yaml]
+name: CI
+
+on:
+  push:
+    branches: ["**"]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  quality:
+    name: Lint, type-check, test, audit
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install
+        run: python -m pip install --upgrade pip && pip install -e ".[dev]"
+
+      # Ordered fast to slow so the cheapest failure is reported first.
+      - name: Format check
+        run: ruff format --check .
+
+      - name: Lint
+        run: ruff check .
+
+      - name: Type check
+        run: mypy --strict src tests
+
+      - name: Unit and integration tests (no paid API calls)
+        run: pytest -m "not slow" --cov=underwriting --cov-report=term-missing --cov-fail-under=90 -rs
+
+      - name: Dependency audit
+        run: pip-audit --skip-editable
+\end{lstlisting}
+
+
+\clearpage
+\section{Extension: per-agent model routing}
+This section goes beyond the lab brief. Section 6 estimated that a cheaper model for the simple steps would cut cost sharply, but only by re-pricing Opus token counts. Here that idea is built and measured: each agent can run on its own model, and three configurations are compared on the same three applications.
+
+\subsection*{Design}
+\begin{center}\small
+\begin{tabularx}{\linewidth}{@{}>{\raggedright\arraybackslash}X l l l l@{}}
+\toprule
+\textbf{Configuration} & \textbf{Intake} & \textbf{Enrichment} & \textbf{Risk scoring} & \textbf{Recommendation} \\
+\midrule
+\texttt{all-opus} (baseline, the pipeline above) & Opus 5.5 & Opus 5.5 & Opus 5.5 & Opus 5.5 \\
+\texttt{mixed} & Haiku 5.5 & Haiku 5.5 & Opus 5.5 & Opus 5.5 \\
+\texttt{all-haiku} & Haiku 5.5 & Haiku 5.5 & Haiku 5.5 & Haiku 5.5 \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+Intake extracts fields from text, and enrichment summarises records that code has already fetched; neither decides anything. Risk scoring and recommendation are the judgement steps, so the mixed configuration keeps the stronger model there. Code still guards both ends whichever model answers: intake rejects missing data, and the policy guard rejects a decision outside the risk bands.
+
+The model is configuration, not code. \texttt{ModelRoutingLLM} is a single \texttt{LLMClient} that forwards each request to the client for the step that sent it, so no agent, prompt or orchestrator code changed. Every trace event records the model that actually answered, so the routing can be audited span by span. It is selected on the command line with \texttt{--routing \{all-opus,all-haiku,mixed\}}, and \texttt{--model STEP=MODEL} overrides one agent. An unknown step, preset or unpriced model is rejected before any paid call. The extension added 98 tests (572 in total), still at 100\% coverage with no paid calls in CI.
+
+Each configuration ran the three sample applications into its own trace folder, and \texttt{uw compare} compared them:
+
+\begin{lstlisting}[style=plain]
+for routing in all-opus mixed all-haiku; do
+  for app in data/applications/app_00*.json; do
+    uw run --routing "$routing" --trace-dir "traces/routing/$routing" "$app"
+  done
+done
+uw compare traces/routing/all-opus traces/routing/mixed traces/routing/all-haiku
+\end{lstlisting}
+
+\begin{landscape}
+\evidence{9a}{A mixed-routing run with its trace (\texttt{uw run --routing mixed --show-trace --trace-dir /tmp/uw data/applications/app\_002\_high\_risk.json}). The models line shows Haiku 5.5 on intake and enrichment and Opus 5.5 on the other two; the two Haiku spans cost about \$0.0002 each against about \$0.0087 for each Opus span.}
+\begin{center}
+\includegraphics[width=\linewidth,height=0.74\textheight,keepaspectratio]{09a.png}
+\end{center}
+\end{landscape}
+
+\evidence{9b}{Output of \texttt{uw compare}: cost, latency and decision agreement for the three configurations, with all-opus as the baseline.}
+\begin{center}\includegraphics[width=\linewidth,height=0.45\textheight,keepaspectratio]{09b.png}\end{center}
+
+\subsection*{Results}
+\begin{center}\small
+\begin{tabularx}{\linewidth}{@{}>{\raggedright\arraybackslash}X r r r r l r l@{}}
+\toprule
+\textbf{Configuration} & \textbf{Cost/case} & \textbf{vs base} & \textbf{Mean} & \textbf{p95} & \textbf{Real-time} & \textbf{10,000/month} & \textbf{Agreement} \\
+\midrule
+all-opus & \$0.0303 & & 10.5 s & 10.8 s & no & \$303.12 & baseline \\
+mixed & \$0.0158 & $-48\%$ & 8.6 s & 9.1 s & no & \$157.92 & 3 of 3 \\
+all-haiku & \$0.0007 & $-98\%$ & 5.9 s & 7.1 s & no & \$6.76 & 3 of 3 \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+\subsubsection*{Per agent (mean of 3 calls, from the trace files)}
+\begin{center}\small
+\begin{tabularx}{\linewidth}{@{}>{\raggedright\arraybackslash}X r r r r@{}}
+\toprule
+\textbf{Agent} & \textbf{Opus 5.5 cost} & \textbf{Opus 5.5 latency} & \textbf{Haiku 5.5 cost} & \textbf{Haiku 5.5 latency} \\
+\midrule
+intake & \$0.0066 & 2.2 s & \$0.0002 & 1.2 to 1.6 s \\
+enrichment & \$0.0077 & 3.0 s & \$0.0002 & 1.4 to 1.5 s \\
+risk scoring & \$0.0081 & 2.8 s & \$0.0002 & 1.4 s \\
+recommendation & \$0.0080 & 2.6 s & \$0.0002 & 1.5 s \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+Every span succeeded on its first attempt; no configuration needed a retry or escalated a case.
+
+\textbf{Decision agreement is not accuracy.} It counts the applications on which a configuration reached the same decision as the baseline. There are three hand-written applications and no labelled ground truth, so agreement shows consistency with the submitted pipeline. It cannot show that either one is right, or how often they would differ on real applications.
+
+\subsection*{What the numbers say}
+\begin{itemize}
+\item \textbf{Mixed routing halves the cost and keeps every decision.} Moving intake and enrichment to Haiku cut the cost per case by 48\%, from \$0.030 to \$0.016; nearly all of what remains is the two Opus judgement steps. It is also 1.9 s faster on average, because each Haiku call takes about half as long as an Opus call.
+\item \textbf{Token counts barely moved.} Haiku used the same input tokens and a similar number of output tokens, so the saving comes from the price per token (40 times lower), not from shorter answers. This confirms section 6's estimate: re-pricing Opus tokens on Haiku predicted \$0.0008 per case for all-Haiku, and the measured figure is \$0.0007.
+\item \textbf{All-Haiku agreed on all three decisions, but its risk scores moved.} Haiku scored the high-risk application at 0.92 (Opus: 0.95) and the borderline one at 0.45 (Opus: 0.50). Both stayed in the same policy band, so the decisions match. But 0.45 is close to the 0.4 approve threshold: a small further shift would let the policy guard allow an approval that Opus would not have reached.
+\item \textbf{No configuration is real-time.} Even all-Haiku has a p95 of 7.1 s against the 5 s limit, because the four calls still run in sequence. Section 6's verdict stands: run underwriting as a batch job.
+\end{itemize}
+
+\subsection*{Recommendation}
+Adopt mixed routing. It halves the cost with no change to any decision in this sample and keeps Opus on the two steps that judge risk and decide. Through the Message Batches API (50\% off) it comes to about \$0.008 per case, or about \$79 a month at 10,000 cases.
+
+Do not move risk scoring and recommendation to Haiku on this evidence. Three cases show consistency, not accuracy, and the borderline case already scored closer to the approve threshold on Haiku. The next step would be an evaluation over a labelled set of applications, with extra cases near the 0.4 and 0.7 thresholds. The prompts were also written for Opus 5.5, and Haiku may do better with prompts tuned for it.
+
+\evidence{9c}{Routing presets and plan resolution (\texttt{src/underwriting/model\_routing.py}).}
+\begin{lstlisting}[style=py]
+"""Which Claude model each agent uses: the routing plan for M9 (optional extra).
+
+Pure configuration, no I/O. A plan maps every pipeline step to a model ID. It is
+built from a default model, an optional named preset and per-step overrides, in
+that order, so ``--routing mixed --model intake=claude-opus-5-5`` means "the mixed
+preset, but intake on Opus". Every model in a plan must have a price, because a
+run whose cost cannot be reported would break the comparison it exists for.
+"""
+
+from collections.abc import Mapping, Sequence
+from types import MappingProxyType
+
+from underwriting.observability.pricing import is_priced
+from underwriting.steps import STEPS
+
+OPUS = "claude-opus-5-5"
+HAIKU = "claude-haiku-5-5"
+
+# Mixed routing: the cheap model for the steps that extract and summarise
+# (intake, enrichment), the strong model for the steps that judge risk and
+# decide (risk scoring, recommendation). See docs/model-routing.md.
+ROUTING_PRESETS: Mapping[str, Mapping[str, str]] = MappingProxyType(
+    {
+        "all-opus": dict.fromkeys(STEPS, OPUS),
+        "all-haiku": dict.fromkeys(STEPS, HAIKU),
+        "mixed": {
+            "intake": HAIKU,
+            "enrichment": HAIKU,
+            "risk_scoring": OPUS,
+            "recommendation": OPUS,
+        },
+    }
+)
+
+
+def resolve_routing(
+    default_model: str,
+    preset: str | None = None,
+    overrides: Sequence[tuple[str, str]] = (),
+) -> dict[str, str]:
+    """Build the step-to-model plan. Raises ``ValueError`` for an unknown preset,
+    step or unpriced model, so a typo fails before any paid call is made."""
+    if preset is not None and preset not in ROUTING_PRESETS:
+        raise ValueError(
+            f"unknown routing preset {preset!r}; choose from {sorted(ROUTING_PRESETS)}"
+        )
+    plan = dict.fromkeys(STEPS, default_model)
+    if preset is not None:
+        plan.update(ROUTING_PRESETS[preset])
+    for step, model in overrides:
+        if step not in STEPS:
+            raise ValueError(f"unknown step {step!r}; choose from {list(STEPS)}")
+        plan[step] = model
+    unpriced = sorted({model for model in plan.values() if not is_priced(model)})
+    if unpriced:
+        raise ValueError(f"no price configured for model(s) {unpriced}")
+    return plan
+
+
+def describe_routing(plan: Mapping[str, str]) -> str:
+    """One line for the console and the screenshots, in pipeline order."""
+    return "  ".join(f"{step}={plan[step]}" for step in STEPS)
+\end{lstlisting}
+
+\evidence{9d}{The router adapter (\texttt{src/underwriting/adapters/model\_router.py}).}
+\begin{lstlisting}[style=py]
+"""Per-agent model routing (M9): one ``LLMClient`` that sends each step to its own model.
+
+``ModelRoutingLLM`` holds one client per step and forwards each request to the
+client for the step that sent it. Agents and the orchestrator are untouched: they
+still see a single ``LLMClient``. The trace records the model that actually
+answered (``LLMResponse.model``), so a routed run is auditable span by span.
+"""
+
+from collections.abc import Callable, Mapping
+
+from underwriting.ports import LLMClient, LLMRequest, LLMResponse
+from underwriting.steps import STEPS, step_of
+
+
+class ModelRoutingLLM:
+    def __init__(self, clients_by_step: Mapping[str, LLMClient]) -> None:
+        missing = [step for step in STEPS if step not in clients_by_step]
+        if missing:
+            raise ValueError(f"no model client for step(s) {missing}")
+        unknown = sorted(set(clients_by_step) - set(STEPS))
+        if unknown:
+            raise ValueError(f"unknown step(s) for model routing: {unknown}")
+        self._clients = dict(clients_by_step)
+
+    def complete(self, request: LLMRequest) -> LLMResponse:
+        step = step_of(request)
+        if step not in self._clients:
+            raise ValueError(f"request from unknown step {step!r} cannot be routed")
+        return self._clients[step].complete(request)
+
+
+def routed_llm(plan: Mapping[str, str], client_for_model: Callable[[str], LLMClient]) -> LLMClient:
+    """Build a router for a step-to-model plan, with one client per distinct model.
+
+    Steps that share a model share its client, so an all-Opus plan opens one
+    connection, not four.
+    """
+    clients = {model: client_for_model(model) for model in dict.fromkeys(plan.values())}
+    return ModelRoutingLLM({step: clients[model] for step, model in plan.items()})
+\end{lstlisting}
+
+\evidence{9e}{The comparison report (\texttt{src/underwriting/reporting/routing\_comparison.py}).}
+\begin{lstlisting}[style=py]
+"""Compare model-routing configurations on cost, latency and decisions (M9, optional extra).
+
+Each configuration is one folder of JSONL traces from running the same sample
+applications with a different step-to-model plan (all Opus, mixed, all Haiku).
+Figures are computed with the M6 cost report, so they reconcile with ``uw report``.
+
+Decisions are compared as **decision agreement** with a baseline configuration:
+the share of applications on which a configuration reached the same decision.
+It is not accuracy. The sample has no labelled ground truth beyond three
+hand-written applications, so agreement shows consistency with the baseline only.
+"""
+
+from collections.abc import Iterable, Sequence
+from dataclasses import dataclass
+
+from underwriting.observability.trace_event import TraceEvent
+from underwriting.reporting.cost_report import (
+    CASES_PER_MONTH,
+    REALTIME_P95_LIMIT_MS,
+    build_report,
+)
+from underwriting.steps import STEPS
+
+NO_DECISION = "none"
+
+
+@dataclass(frozen=True, slots=True)
+class ConfigurationSummary:
+    name: str
+    models_by_step: tuple[tuple[str, str], ...]  # (step, model), in pipeline order
+    cases: int
+    mean_cost_per_case_usd: float
+    mean_duration_per_case_ms: float
+    p95_duration_per_case_ms: float
+    decisions: tuple[tuple[str, str], ...]  # (case_id, decision), sorted by case_id
+
+    @property
+    def monthly_cost_usd(self) -> float:
+        return self.mean_cost_per_case_usd * CASES_PER_MONTH
+
+
+@dataclass(frozen=True, slots=True)
+class DecisionAgreement:
+    configuration: str
+    matched: int
+    compared: int
+    differences: tuple[tuple[str, str, str], ...]  # (case_id, baseline, this configuration)
+
+
+def latest_trace_per_case(events: Iterable[TraceEvent]) -> list[TraceEvent]:
+    """Keep only the last trace of each case, so a re-run replaces, not averages, a run.
+
+    Trace files are append-only (one new trace per run), so the trace seen last
+    for a case is its most recent run.
+    """
+    ordered = list(events)
+    latest = {event.case_id: event.trace_id for event in ordered}
+    return [event for event in ordered if latest[event.case_id] == event.trace_id]
+
+
+def _models_by_step(events: Sequence[TraceEvent]) -> tuple[tuple[str, str], ...]:
+    """The model that answered each step; ``mixed`` if a step was answered by several."""
+    seen: dict[str, set[str]] = {}
+    for event in events:
+        if event.model is not None:
+            seen.setdefault(event.step, set()).add(event.model)
+    return tuple(
+        (step, next(iter(seen[step])) if len(seen[step]) == 1 else "mixed")
+        for step in STEPS
+        if step in seen
+    )
+
+
+def summarise_configuration(name: str, events: Sequence[TraceEvent]) -> ConfigurationSummary:
+    """One configuration's cost, latency and per-case decisions, from its latest traces."""
+    latest = latest_trace_per_case(events)
+    report = build_report(latest)
+    return ConfigurationSummary(
+        name=name,
+        models_by_step=_models_by_step(latest),
+        cases=len(report.cases),
+        mean_cost_per_case_usd=report.mean_cost_per_case_usd,
+        mean_duration_per_case_ms=report.mean_duration_per_case_ms,
+        p95_duration_per_case_ms=report.p95_duration_per_case_ms,
+        decisions=tuple(
+            sorted((case.case_id, case.decision or NO_DECISION) for case in report.cases)
+        ),
+    )
+
+
+def decision_agreement(
+    baseline: ConfigurationSummary, candidate: ConfigurationSummary
+) -> DecisionAgreement:
+    """Compare decisions on the applications both configurations ran."""
+    baseline_decisions = dict(baseline.decisions)
+    shared = [
+        (case_id, baseline_decisions[case_id], decision)
+        for case_id, decision in candidate.decisions
+        if case_id in baseline_decisions
+    ]
+    return DecisionAgreement(
+        configuration=candidate.name,
+        matched=sum(1 for _, ours, theirs in shared if ours == theirs),
+        compared=len(shared),
+        differences=tuple(row for row in shared if row[1] != row[2]),
+    )
+
+
+def cost_change(baseline_usd: float, candidate_usd: float) -> float | None:
+    """Fractional change against the baseline; ``None`` when the baseline cost nothing."""
+    if baseline_usd == 0:
+        return None
+    return (candidate_usd - baseline_usd) / baseline_usd
+
+
+def _cost_change_text(baseline: ConfigurationSummary, candidate: ConfigurationSummary) -> str:
+    if candidate is baseline:
+        return "baseline"
+    change = cost_change(baseline.mean_cost_per_case_usd, candidate.mean_cost_per_case_usd)
+    return "n/a" if change is None else f"{change:+.0%}"
+
+
+def _agreement_text(baseline: ConfigurationSummary, candidate: ConfigurationSummary) -> str:
+    if candidate is baseline:
+        return "baseline"
+    agreement = decision_agreement(baseline, candidate)
+    return f"{agreement.matched}/{agreement.compared}"
+
+
+def render_comparison(configurations: Sequence[ConfigurationSummary]) -> str:
+    """A table of every configuration against the first one (the baseline)."""
+    if not configurations:
+        raise ValueError("no configurations to compare")
+    baseline = configurations[0]
+    rule = "-" * 105
+    lines = [
+        f"Model routing comparison (baseline: {baseline.name})",
+        rule,
+        f"{'configuration':<16}{'cases':>6}{'cost/case $':>13}{'vs base':>9}{'mean s':>8}"
+        f"{'p95 s':>7}{'real-time':>11}{f'$/month @{CASES_PER_MONTH:,}':>17}"
+        f"{'decision agreement':>20}",
+        rule,
+    ]
+    lines += [
+        f"{c.name:<16}{c.cases:>6}{c.mean_cost_per_case_usd:>13.4f}"
+        f"{_cost_change_text(baseline, c):>9}{c.mean_duration_per_case_ms / 1000:>8.1f}"
+        f"{c.p95_duration_per_case_ms / 1000:>7.1f}"
+        f"{'yes' if c.p95_duration_per_case_ms <= REALTIME_P95_LIMIT_MS else 'no':>11}"
+        f"{c.monthly_cost_usd:>17,.2f}{_agreement_text(baseline, c):>20}"
+        for c in configurations
+    ]
+    lines += [rule, "Model per agent"]
+    lines += [
+        f"  {c.name:<14}" + "  ".join(f"{step}={model}" for step, model in c.models_by_step)
+        for c in configurations
+    ]
+    lines += ["", "Decisions per application"]
+    lines += [
+        f"  {c.name:<14}" + "  ".join(f"{case}={decision}" for case, decision in c.decisions)
+        for c in configurations
+    ]
+    differences = [
+        f"  {c.name:<14}{case}: {theirs} (baseline {ours})"
+        for c in configurations[1:]
+        for case, ours, theirs in decision_agreement(baseline, c).differences
+    ]
+    lines += ["", f"Decisions that differ from {baseline.name}"]
+    lines += differences or ["  none"]
+    lines += [
+        "",
+        f"Decision agreement = same decision as {baseline.name} on the same applications.",
+        "It measures consistency with the baseline, not accuracy: there is no labelled ground",
+        f"truth, and {baseline.cases} applications is too few to generalise from.",
+    ]
+    return "\n".join(lines)
+\end{lstlisting}
+
+\evidence{9f}{Integration tests: mixed routing through the real orchestrator, tracer and fault injection (\texttt{tests/integration/}\allowbreak\texttt{test\_model\_routing.py}).}
+\begin{lstlisting}[style=py]
+"""Mixed model routing through the real orchestrator, tracer and fault injection (M9)."""
+
+from tests.fakes import FakeClock, InMemoryTraceSink, RecordingSleeper, ReplyByStepLLM
+from tests.samples import (
+    ENRICHMENT_REPLY,
+    INTAKE_REPLY,
+    RAW_APPLICATION,
+    RECOMMENDATION_REPLY,
+    RISK_REPLY,
+)
+from underwriting.adapters.fault_injection import FaultInjectingLLM
+from underwriting.adapters.mock_sources import (
+    InMemoryClaimsHistory,
+    InMemoryCreditBureau,
+    InMemoryPropertyData,
+)
+from underwriting.adapters.model_router import routed_llm
+from underwriting.model_routing import HAIKU, OPUS, resolve_routing
+from underwriting.observability.pricing import call_cost_usd
+from underwriting.observability.trace_event import TraceEvent
+from underwriting.observability.tracer import Tracer
+from underwriting.pipeline.orchestrator import PipelineDeps, run_case
+from underwriting.ports import LLMClient
+
+REPLIES = {
+    "intake": INTAKE_REPLY,
+    "enrichment": ENRICHMENT_REPLY,
+    "risk_scoring": RISK_REPLY,
+    "recommendation": RECOMMENDATION_REPLY,
+}
+
+
+def _mixed_llm() -> LLMClient:
+    return routed_llm(resolve_routing(OPUS, "mixed"), lambda m: ReplyByStepLLM(REPLIES, model=m))
+
+
+def _events(llm: LLMClient) -> tuple[TraceEvent, ...]:
+    tracer = Tracer(InMemoryTraceSink(), FakeClock(), "trace-1", RAW_APPLICATION.application_id)
+    deps = PipelineDeps(
+        llm=llm,
+        credit_bureau=InMemoryCreditBureau(),
+        claims_history=InMemoryClaimsHistory(),
+        property_data=InMemoryPropertyData(),
+        sleeper=RecordingSleeper(),
+    )
+    run_case(RAW_APPLICATION, deps, tracer)
+    return tracer.events
+
+
+MIXED_EVENTS = _events(_mixed_llm())
+
+
+def test_mixed_routing_traces_planned_model_for_each_agent() -> None:
+    assert [e.model for e in MIXED_EVENTS] == [HAIKU, HAIKU, OPUS, OPUS]
+
+
+def test_mixed_routing_prices_each_span_on_its_own_model() -> None:
+    # ReplyByStepLLM reports 700 input and 200 output tokens per call.
+    assert MIXED_EVENTS[0].cost_usd == round(call_cost_usd(HAIKU, 700, 200), 6)
+
+
+def test_mixed_routing_still_reaches_a_decision() -> None:
+    assert (MIXED_EVENTS[-1].output or {}).get("decision") == "approve"
+
+
+def test_fault_injection_wraps_routed_model_and_still_recovers() -> None:
+    events = _events(FaultInjectingLLM(_mixed_llm(), {"intake": 1}))
+
+    assert [(e.step, e.attempt, e.model) for e in events[:2]] == [
+        ("intake", 1, None),
+        ("intake", 2, HAIKU),
+    ]
+\end{lstlisting}
+
+\end{document}

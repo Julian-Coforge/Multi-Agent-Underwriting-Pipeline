@@ -1,6 +1,6 @@
 import pytest
 
-from underwriting.observability.pricing import ModelPrice, call_cost_usd
+from underwriting.observability.pricing import ModelPrice, call_cost_usd, is_priced
 
 
 def test_call_cost_usd_opus_matches_published_rates() -> None:
@@ -30,3 +30,16 @@ def test_call_cost_usd_suffixed_model_id_uses_base_price() -> None:
 def test_call_cost_usd_unpriced_model_raises() -> None:
     with pytest.raises(ValueError, match="no price configured"):
         call_cost_usd("unknown-model", 1, 1)
+
+
+# ---------- is_priced ----------
+def test_is_priced_known_model_is_true() -> None:
+    assert is_priced("claude-haiku-5-5") is True
+
+
+def test_is_priced_suffixed_model_id_is_true() -> None:
+    assert is_priced("claude-opus-5-5-20261101") is True
+
+
+def test_is_priced_unknown_model_is_false() -> None:
+    assert is_priced("claude-unknown-1") is False

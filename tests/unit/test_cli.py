@@ -6,7 +6,7 @@ from pathlib import Path
 
 import pytest
 
-from tests.fakes import FakeClock, RecordingSleeper, ScriptedLLM
+from tests.fakes import FAKE_MODEL, FakeClock, RecordingSleeper, ReplyByStepLLM, ScriptedLLM
 from tests.samples import ENRICHMENT_REPLY, RECOMMENDATION_REPLY, RISK_REPLY
 from underwriting.cli import (
     EXIT_OK,
@@ -93,12 +93,20 @@ def test_run_intake_timeout_returns_transient_exit_code() -> None:
 def test_main_run_intake_step_uses_injected_llm(tmp_path: Path) -> None:
     argv = ["run", "--step", "intake", str(_write_application(tmp_path))]
 
-    assert main(argv, llm_factory=lambda: ScriptedLLM([EXTRACTION]), out=io.StringIO()) == EXIT_OK
+    assert (
+        main(
+            argv,
+            llm_factory=lambda _model: ScriptedLLM([EXTRACTION]),
+            out=io.StringIO(),
+            default_model=lambda: FAKE_MODEL,
+        )
+        == EXIT_OK
+    )
 
 
 def test_main_without_command_exits_with_usage_error() -> None:
     with pytest.raises(SystemExit):
-        main([], llm_factory=lambda: ScriptedLLM([]), out=io.StringIO())
+        main([], llm_factory=lambda _model: ScriptedLLM([]), out=io.StringIO())
 
 
 # ---------- traced enrichment step ----------
@@ -112,11 +120,12 @@ def _run_enrichment_step(
     argv = ["run", "--step", "enrichment", "--trace-dir", str(tmp_path / "traces"), *flags]
     code = main(
         [*argv, str(_write_application(tmp_path))],
-        llm_factory=lambda: ScriptedLLM(script),
+        llm_factory=lambda _model: ScriptedLLM(script),
         out=out,
         clock=FakeClock(),
         new_trace_id=lambda: "trace-1",
         sleeper=RecordingSleeper(),
+        default_model=lambda: FAKE_MODEL,
     )
     return code, out.getvalue()
 
@@ -194,11 +203,12 @@ def _run_full(tmp_path: Path, script: list[str | Exception], *flags: str) -> tup
     out = io.StringIO()
     code = main(
         ["run", "--trace-dir", str(tmp_path / "traces"), *flags, str(_write_application(tmp_path))],
-        llm_factory=lambda: ScriptedLLM(script),
+        llm_factory=lambda _model: ScriptedLLM(script),
         out=out,
         clock=FakeClock(),
         new_trace_id=lambda: "trace-1",
         sleeper=RecordingSleeper(),
+        default_model=lambda: FAKE_MODEL,
     )
     return code, out.getvalue()
 
@@ -292,3 +302,127 @@ def test_main_prints_non_ascii_rationale_unescaped(tmp_path: Path) -> None:
     script: list[str | Exception] = [EXTRACTION, ENRICHMENT_REPLY, RISK_REPLY, reply]
 
     assert "0.0\N{EN DASH}0.4" in _run_full(tmp_path, script)[1]
+
+
+# ---------- model routing (M9) ----------
+HAIKU_MODEL = "claude-haiku-5-5"
+REPLIES_BY_STEP = {
+    "intake": EXTRACTION,
+    "enrichment": ENRICHMENT_REPLY,
+    "risk_scoring": RISK_REPLY,
+    "recommendation": RECOMMENDATION_REPLY,
+}
+
+
+def _run_routed(tmp_path: Path, *flags: str, trace_dir: str = "traces") -> tuple[int, str]:
+    out = io.StringIO()
+    argv = ["run", "--trace-dir", str(tmp_path / trace_dir), *flags]
+    code = main(
+        [*argv, str(_write_application(tmp_path))],
+        llm_factory=lambda model: ReplyByStepLLM(REPLIES_BY_STEP, model=model),
+        out=out,
+        clock=FakeClock(),
+        new_trace_id=lambda: "trace-1",
+        sleeper=RecordingSleeper(),
+        default_model=lambda: FAKE_MODEL,
+    )
+    return code, out.getvalue()
+
+
+def _traced_models(tmp_path: Path) -> list[str]:
+    lines = (tmp_path / "traces" / "APP-001.jsonl").read_text().splitlines()
+    return [json.loads(line)["model"] for line in lines]
+
+
+def test_main_default_routing_prints_default_model_for_every_agent(tmp_path: Path) -> None:
+    output = _run_full(tmp_path, FULL_SCRIPT)[1]
+
+    assert "recommendation=claude-opus-5-5" in output
+
+
+def test_main_mixed_routing_prints_models_line(tmp_path: Path) -> None:
+    output = _run_routed(tmp_path, "--routing", "mixed")[1]
+
+    assert "models  intake=claude-haiku-5-5  enrichment=claude-haiku-5-5" in output
+
+
+def test_main_mixed_routing_traces_model_that_answered_each_agent(tmp_path: Path) -> None:
+    _run_routed(tmp_path, "--routing", "mixed")
+
+    assert _traced_models(tmp_path) == [HAIKU_MODEL, HAIKU_MODEL, FAKE_MODEL, FAKE_MODEL]
+
+
+def test_main_model_override_routes_one_agent(tmp_path: Path) -> None:
+    _run_routed(tmp_path, "--model", f"risk_scoring={HAIKU_MODEL}")
+
+    assert _traced_models(tmp_path)[2] == HAIKU_MODEL
+
+
+def test_main_intake_step_uses_routed_model(tmp_path: Path) -> None:
+    output = _run_routed(tmp_path, "--step", "intake", "--routing", "all-haiku")[1]
+
+    assert "model claude-haiku-5-5" in output
+
+
+def test_main_model_override_with_unknown_step_is_usage_error(tmp_path: Path) -> None:
+    with pytest.raises(SystemExit):
+        _run_routed(tmp_path, "--model", f"pricing={HAIKU_MODEL}")
+
+
+def test_main_model_override_without_model_is_usage_error(tmp_path: Path) -> None:
+    with pytest.raises(SystemExit):
+        _run_routed(tmp_path, "--model", "intake=")
+
+
+def test_main_model_override_with_unpriced_model_is_usage_error(tmp_path: Path) -> None:
+    with pytest.raises(SystemExit):
+        _run_routed(tmp_path, "--model", "intake=claude-unknown-1")
+
+
+def test_main_unknown_routing_preset_is_usage_error(tmp_path: Path) -> None:
+    with pytest.raises(SystemExit):
+        _run_routed(tmp_path, "--routing", "all-sonnet")
+
+
+# ---------- compare (M9) ----------
+def _compare(tmp_path: Path, *folders: str) -> tuple[int, str]:
+    out = io.StringIO()
+    argv = ["compare", *(str(tmp_path / folder) for folder in folders)]
+    return main(argv, out=out), out.getvalue()
+
+
+def _compare_two_configurations(tmp_path: Path) -> tuple[int, str]:
+    _run_routed(tmp_path, trace_dir="all-opus")
+    _run_routed(tmp_path, "--routing", "mixed", trace_dir="mixed")
+    return _compare(tmp_path, "all-opus", "mixed")
+
+
+def test_main_compare_returns_exit_ok(tmp_path: Path) -> None:
+    assert _compare_two_configurations(tmp_path)[0] == EXIT_OK
+
+
+def test_main_compare_uses_folder_names_as_configuration_names(tmp_path: Path) -> None:
+    assert "baseline: all-opus" in _compare_two_configurations(tmp_path)[1]
+
+
+def test_main_compare_same_decisions_agree_fully(tmp_path: Path) -> None:
+    assert "1/1" in _compare_two_configurations(tmp_path)[1]
+
+
+def test_main_compare_empty_folder_returns_permanent_exit_code(tmp_path: Path) -> None:
+    _run_routed(tmp_path, trace_dir="all-opus")
+    (tmp_path / "empty").mkdir()
+
+    assert _compare(tmp_path, "all-opus", "empty")[0] == EXIT_PERMANENT_FAILURE
+
+
+def test_main_compare_empty_folder_is_named(tmp_path: Path) -> None:
+    _run_routed(tmp_path, trace_dir="all-opus")
+    (tmp_path / "empty").mkdir()
+
+    assert "empty" in _compare(tmp_path, "all-opus", "empty")[1]
+
+
+def test_main_compare_single_folder_is_usage_error(tmp_path: Path) -> None:
+    with pytest.raises(SystemExit):
+        _compare(tmp_path, "all-opus")

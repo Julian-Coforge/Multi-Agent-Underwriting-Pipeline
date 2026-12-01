@@ -26,11 +26,13 @@ uw run --step enrichment --show-trace data/applications/app_001_low_risk.json
 uw run --show-trace data/applications/app_001_low_risk.json
 uw report traces
 uw run --show-trace --trace-dir /tmp/uw --inject-fault risk_scoring=3 data/applications/app_001_low_risk.json
+uw run --routing mixed --trace-dir traces/routing/mixed data/applications/app_001_low_risk.json
+uw compare traces/routing/all-opus traces/routing/mixed traces/routing/all-haiku
 ```
 
 `--step intake` runs the intake agent alone and prints the extracted profile (national ID masked), the token counts and the cost.
 
-Without `--step` (or with `--step all`), the full pipeline runs: intake, enrichment, risk scoring and recommendation, ending with a decision of approve, deny or refer_to_human. `--step enrichment` runs only the first two. Every agent call is traced. `uw report traces` reads the traces and prints cost and latency per agent and per case, with the real-time vs batch verdict explained in [docs/cost-latency.md](docs/cost-latency.md). Each run appends its trace events to `traces/<application_id>.jsonl` (change with `--trace-dir`). A failing step is retried up to 3 times with backoff; if it still fails, the case is referred to a human with the failed step recorded, and no later agent runs. `--inject-fault STEP=N` makes the first N model calls for a step fail, to show this (N=2 recovers, N=3 escalates). `--show-trace` also prints the trace as a table: agent, status, duration, tokens, cost, and the masked input and output of each step.
+Without `--step` (or with `--step all`), the full pipeline runs: intake, enrichment, risk scoring and recommendation, ending with a decision of approve, deny or refer_to_human. `--step enrichment` runs only the first two. Every agent call is traced. `uw report traces` reads the traces and prints cost and latency per agent and per case, with the real-time vs batch verdict explained in [docs/cost-latency.md](docs/cost-latency.md). Each run appends its trace events to `traces/<application_id>.jsonl` (change with `--trace-dir`). A failing step is retried up to 3 times with backoff; if it still fails, the case is referred to a human with the failed step recorded, and no later agent runs. `--inject-fault STEP=N` makes the first N model calls for a step fail, to show this (N=2 recovers, N=3 escalates). `--show-trace` also prints the trace as a table: agent, status, duration, tokens, cost, and the masked input and output of each step. `--routing mixed` runs intake and enrichment on Claude Haiku 5.5 and the other two agents on Claude Opus 5.5 (`all-opus` and `all-haiku` are the comparison points, and `--model STEP=MODEL` overrides one agent); `uw compare` compares the configurations, as described in [docs/model-routing.md](docs/model-routing.md).
 
 ## Checks
 
@@ -58,7 +60,7 @@ pip-audit --skip-editable
 | `src/underwriting/cli.py` | `uw` entry point, the only place real dependencies are wired. |
 | `data/applications/` | Three mock applications: low risk (approve), high risk (deny), borderline (refer). |
 | `traces/` | Committed JSONL traces of the three real runs, one file per application. |
-| `src/underwriting/reporting/` | Cost and latency report built from trace files (`uw report`). |
+| `src/underwriting/reporting/` | Cost and latency report built from trace files (`uw report`), and the model-routing comparison (`uw compare`). |
 | `tests/eval/` | Slow, paid tests against the real model, deselected by default (`pytest -m slow -rs tests/eval`). |
 | `tests/unit/` | Fast AAA unit tests with fakes. |
 | `tests/integration/` | Agents wired through the real orchestrator and tracer, with a scripted model. |
