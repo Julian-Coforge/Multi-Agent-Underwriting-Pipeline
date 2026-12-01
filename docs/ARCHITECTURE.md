@@ -2,7 +2,7 @@
 
 This is a living document. It explains how the underwriting pipeline works, what each file and function does, and what changed in each milestone. Every milestone PR updates it. For the reasons behind decisions, see [PLAN.md](PLAN.md) and the ADRs in [adr/](adr/).
 
-**Current state (end of M7):** the full four-agent pipeline runs end to end with `uw run <file>`. Every agent call is traced to a JSONL file and an optional console table. Three sample applications, one per outcome, have committed traces in `traces/`, and `uw report` turns those traces into a cost and latency analysis ([cost-latency.md](cost-latency.md)). A failing step is retried with backoff (3 attempts, waits of 0.5 s then 1.0 s); if it still fails, the case is escalated: it is referred to a human with the failed step recorded, and no later agent runs.
+**Current state (end of M8, submitted):** the full four-agent pipeline runs end to end with `uw run <file>`. Every agent call is traced to a JSONL file and an optional console table. Three sample applications, one per outcome, have committed traces in `traces/`, and `uw report` turns those traces into a cost and latency analysis ([cost-latency.md](cost-latency.md)). A failing step is retried with backoff (3 attempts, waits of 0.5 s then 1.0 s); if it still fails, the case is escalated: it is referred to a human with the failed step recorded, and no later agent runs.
 
 ---
 
@@ -281,6 +281,13 @@ ruff format --check . && ruff check . && mypy --strict src tests
 ---
 
 ## 7. Changelog
+
+### M8: final CI run and submission
+
+- CI (`.github/workflows/ci.yml`, in place since M0) passed on `main` after the M7 merge: format, lint, `mypy --strict`, 474 tests at 100% coverage with no paid API calls, and `pip-audit`.
+- Every item on the plan's deliverable checklist is ticked (`docs/PLAN.md`).
+- Added `docs/submission/Week8_Underwriting_Pipeline.pdf`: the screenshots and code in rubric order, with the ADR-0001 text in section 1 and the cost and latency analysis in section 6.
+- The `submission` tag marks the commit the PDF was taken from.
 
 ### M7: failure handling, retry then escalate
 
