@@ -3,8 +3,8 @@
 ADR-0001 chooses explicit message passing: each agent receives one frozen message
 and returns the next. Freezing (``frozen=True``) means no agent can mutate what it
 was handed, and ``extra="forbid"`` means a message cannot silently carry fields its
-type does not declare. Together they enforce the agent boundaries the State and
-Memory lecture warns about (stale data, context bleed).
+type does not declare. Together they prevent two memory failures between agents:
+stale data and context bleed.
 """
 
 from __future__ import annotations

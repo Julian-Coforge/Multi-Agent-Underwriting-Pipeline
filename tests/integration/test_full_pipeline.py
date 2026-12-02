@@ -138,7 +138,7 @@ def test_policy_breaking_recommendation_is_referred_to_human() -> None:
     assert result.decision is Decision.REFER_TO_HUMAN
 
 
-# ---------- context bleed (State lecture, Use Case 5) ----------
+# ---------- context bleed: nothing leaks from one case to the next ----------
 def test_second_case_result_is_for_the_second_application() -> None:
     assert SECOND_RESULT.application_id == "APP-002"
 
