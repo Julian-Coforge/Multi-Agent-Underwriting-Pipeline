@@ -1,6 +1,6 @@
 """Error taxonomy shared by agents, adapters and (from M7) the retry policy.
 
-The split decides what happens next (Integration lecture, Use Case 5):
+The split decides what happens next:
 a transient failure is worth retrying; a permanent one is escalated at once,
 because retrying cannot change the outcome.
 """

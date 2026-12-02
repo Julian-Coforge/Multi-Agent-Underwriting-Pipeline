@@ -1,4 +1,4 @@
-"""Retry then escalate (plan: failure handling; Integration lecture, Use Case 5).
+"""Retry then escalate: retry transient failures, hand the rest to a human.
 
 A transient failure (timeout, rate limit, malformed or policy-breaking output) is
 retried with exponential backoff. A permanent failure, or a transient one that

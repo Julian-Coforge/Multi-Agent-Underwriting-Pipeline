@@ -92,7 +92,7 @@
 Four agents (intake, enrichment, risk scoring, recommendation), each making one Claude call
 (Claude Opus 5.5, effort low), wired by explicit message passing in Python. Every agent attempt is
 traced to JSONL, transient failures are retried with backoff and then escalated to a human, and
-GitHub Actions runs format, lint, strict type checking, 696 tests at 100\% coverage and a dependency
+GitHub Actions runs format, lint, strict type checking, 704 tests at 100\% coverage and a dependency
 audit on every push.
 
 \medskip
@@ -130,13 +130,13 @@ The decision record below was written and accepted in milestone M0, before any o
 \item \textbf{Decided before:} any orchestrator code
 \end{itemize}
 \subsection*{Context}
-The pipeline has four agents: intake, enrichment, risk scoring and recommendation. Each makes one LLM call. The State and Memory Management lecture offers two ways for agents to share what they know:
+The pipeline has four agents: intake, enrichment, risk scoring and recommendation. Each makes one LLM call. There are two ways for agents to share what they know:
 
 \begin{enumerate}
 \item \textbf{Shared state store:} one case record (a dict, file or database) that every agent reads and writes.
 \item \textbf{Message passing:} each agent's output is handed explicitly to the next agent as its input. No agent reads a store it was not given.
 \end{enumerate}
-The lecture also names three failure modes that poor memory design causes: stale data, context bleed between cases, and unbounded growth.
+There are also three failure modes that poor memory design causes: stale data, context bleed between cases, and unbounded growth.
 
 \subsection*{Decision}
 Use \textbf{explicit message passing with typed, immutable handoffs}.
@@ -192,13 +192,14 @@ The extra plumbing is four function calls in one orchestrator. In return, the fo
 \begin{itemize}
 \item Adding a field means changing the message type, which mypy and Pydantic check everywhere it is used.
 \item An escalated case ends as \texttt{CaseResult(decision=REFER\_TO\_HUMAN, escalation=...)}. The model forbids an escalated case from carrying any other decision.
-\item If cases later span days (State lecture, Use Case 3), the same messages can be persisted as a case log without changing the agents.
+\item If cases later span days, the same messages can be persisted as a case log without changing the agents.
 \end{itemize}
 \subsection*{Alternatives rejected}
 \begin{itemize}
 \item \textbf{Shared dict case record:} rejected for the reasons in the table above.
-\item \textbf{Event-driven flow with queues (Integration lecture, Use Case 4):} the right shape at volume, but it adds a broker and asynchronous handling that the lab does not score. The typed messages here are the events such a flow would carry, so a queue could be added behind the orchestrator later.
+\item \textbf{Event-driven flow with queues:} right shape at volume, but it adds a broker and asynchronous handling that the lab does not score. The typed messages here are the events such a flow would carry, so a queue could be added behind the orchestrator later.
 \end{itemize}
+
 \clearpage
 \section{Agents and unit tests}
 Each agent is a typed function: one message in, one message out, with the model client injected. Unit tests use a hardcoded input and a scripted model (no network), follow Arrange-Act-Assert with one assertion per test, and cover success, malformed output and failure. Each agent's test file is followed by its passing run.
@@ -844,9 +845,9 @@ def test_recommendation_agent_propagates_llm_transient_error() -> None:
 
 \begin{landscape}
 
-\evidence{2k}{All four agents evaluated against the real model: \texttt{pytest -m slow -v tests/eval} (17 passed; figure 2n shows what each asserts). These paid tests are deselected in CI.}
+\evidence{2k}{All four agents evaluated against the real model: \texttt{pytest -m slow -v tests/eval} (27 passed; figures 2n and 2o show what each asserts). These paid tests are deselected in CI.}
 \begin{center}
-\shot{02k_final.png}{0.78}
+\shot{02k_v2.png}{0.78}
 \end{center}
 \end{landscape}
 
@@ -969,7 +970,7 @@ def test_allowed_decisions_by_score_band(score: float, expected: frozenset[Decis
     assert allowed_decisions(score) == expected
 \end{lstlisting}
 
-\evidence{2n}{Eval code for figure 2k: what each paid test asserts (\texttt{tests/eval/test\_real\_intake.py} and \texttt{tests/eval/test\_real\_agents.py}). Each checks a correct outcome: the specific undeclared claims, the score band, and the decision, including a borderline applicant who must be referred. Two known limits: each eval runs once on a model that is not deterministic, so a pass shows behaviour on that run, not a pass rate; and the date of birth is trusted from the model (it is not checked against the submitted text, and the eval checks it for one applicant), which is low risk because it keys no lookup and does not feed the score.}
+\evidence{2n}{Eval code for figure 2k: what each paid test asserts (\texttt{tests/eval/test\_real\_intake.py} and \texttt{tests/eval/test\_real\_agents.py}). Each checks a correct outcome: each undeclared claim reported as undeclared, the score band, the decision, and that the rationale argues for that decision and cites the score, including a borderline applicant who must be referred. Free text is checked for what it means by a grader model (figure 2o), never by looking for a word, so a note saying \texttt{in\_flood\_zone is false} cannot pass the flood check. Three negative controls feed the grader text with the right words and the wrong meaning, and it must reject them. Two known limits: each eval runs once on a model that is not deterministic, so a pass shows behaviour on that run, not a pass rate; and the date of birth is trusted from the model (it is not checked against the submitted text, and the eval checks it for one applicant), which is low risk because it keys no lookup and does not feed the score.}
 \begin{lstlisting}[style=py]
 """Slow, paid twin of the intake unit tests: the real model on the real mock application.
 
@@ -1033,8 +1034,11 @@ def test_real_intake_agent_national_id_matches_the_form(profile: ApplicantProfil
 
 The real model runs on known mock records for a low-risk, a borderline and a
 high-risk applicant. Each assertion checks a correct outcome, not just a non-empty
-one: the specific undeclared claims are found, the score lands in the right
-policy band, and the decision matches the band (refer included, the hardest one).
+one: each undeclared claim is reported as undeclared, the score lands in the right
+policy band, and the decision and its rationale match the case (refer included).
+Free-text outputs are checked for what they mean, by a grader model answering one
+yes/no question (``tests/eval/grader.py``), never by looking for a word. Negative
+controls prove the grader rejects text that has the right words but the wrong meaning.
 Deselected by default and in CI. Run locally with:
     pytest -m slow -rs tests/eval
 """
@@ -1045,6 +1049,7 @@ from datetime import date
 import pytest
 from dotenv import load_dotenv
 
+from tests.eval.grader import text_says
 from underwriting.adapters.mock_sources import (
     BORDERLINE_ID,
     HIGH_RISK_ID,
@@ -1110,16 +1115,23 @@ BORDERLINE_PROFILE = ApplicantProfile(
     ),
 )
 
-UNDECLARED_CLAIM_YEARS = {"2019", "2021", "2023"}  # the high-risk applicant's mock claims
+UNDECLARED_CLAIM_YEARS = (2019, 2021, 2023)  # the high-risk applicant's mock claims
+
+IN_FLOOD_ZONE = "Do these notes state that the property IS in a flood zone?"
 
 
-def _years_mentioned(texts: tuple[str, ...]) -> set[str]:
-    joined = " ".join(texts)
-    return {year for year in UNDECLARED_CLAIM_YEARS if year in joined}
+def _undeclared(year: int) -> str:
+    return (
+        f"Does any statement say that a {year} claim appears in the records but was "
+        "NOT declared by the applicant?"
+    )
 
 
-def _mentions(texts: tuple[str, ...], word: str) -> bool:
-    return any(word in text.lower() for text in texts)
+def _rationale_supports(decision: Decision, score: float) -> str:
+    return (
+        f"Does this rationale argue for the decision '{decision.value}', and does it "
+        f"cite the risk score {score}?"
+    )
 
 
 def _enrich(profile: ApplicantProfile, llm: LLMClient) -> EnrichedCase:
@@ -1132,6 +1144,11 @@ def _enrich(profile: ApplicantProfile, llm: LLMClient) -> EnrichedCase:
 @pytest.fixture(scope="module")
 def llm() -> LLMClient:
     return build_llm(configured_default_model())
+
+
+@pytest.fixture(scope="module")
+def grader(llm: LLMClient) -> LLMClient:
+    return llm
 
 
 @pytest.fixture(scope="module")
@@ -1187,17 +1204,26 @@ def borderline_recommendation(
 
 # ---------- enrichment ----------
 def test_real_enrichment_agent_notes_flood_zone_for_flood_zone_property(
-    high_case: EnrichedCase,
+    high_case: EnrichedCase, grader: LLMClient
 ) -> None:
-    assert _mentions(high_case.risk_notes, "flood") is True
+    assert text_says(grader, IN_FLOOD_ZONE, high_case.risk_notes) is True
+
+
+def test_real_enrichment_agent_does_not_place_dry_property_in_flood_zone(
+    low_case: EnrichedCase, grader: LLMClient
+) -> None:
+    assert text_says(grader, IN_FLOOD_ZONE, low_case.risk_notes) is False
 
 
 def test_real_enrichment_agent_clean_applicant_has_no_conflicts(low_case: EnrichedCase) -> None:
     assert low_case.conflicts_with_declared == ()
 
 
-def test_real_enrichment_agent_finds_each_undeclared_claim(high_case: EnrichedCase) -> None:
-    assert _years_mentioned(high_case.conflicts_with_declared) == UNDECLARED_CLAIM_YEARS
+@pytest.mark.parametrize("year", UNDECLARED_CLAIM_YEARS, ids=str)
+def test_real_enrichment_agent_reports_each_undeclared_claim(
+    high_case: EnrichedCase, grader: LLMClient, year: int
+) -> None:
+    assert text_says(grader, _undeclared(year), high_case.conflicts_with_declared) is True
 
 
 def test_real_enrichment_agent_declared_claim_is_not_a_conflict(
@@ -1226,7 +1252,8 @@ def test_real_risk_scoring_agent_scores_borderline_applicant_in_refer_band(
 def test_real_risk_scoring_agent_names_flood_risk_for_flood_zone_applicant(
     high_assessment: RiskAssessment,
 ) -> None:
-    assert _mentions(high_assessment.risk_factors, "flood") is True
+    # risk_factors are labels for what raised the score, so a flood label is a flood risk.
+    assert any("flood" in factor for factor in high_assessment.risk_factors) is True
 
 
 # ---------- recommendation ----------
@@ -1246,6 +1273,93 @@ def test_real_recommendation_agent_refers_borderline_applicant(
     borderline_recommendation: Recommendation,
 ) -> None:
     assert borderline_recommendation.decision is Decision.REFER_TO_HUMAN
+
+
+@pytest.mark.parametrize("case", ["low", "high", "borderline"], ids=str)
+def test_real_recommendation_agent_rationale_supports_its_decision(
+    case: str, request: pytest.FixtureRequest, grader: LLMClient
+) -> None:
+    recommendation: Recommendation = request.getfixturevalue(f"{case}_recommendation")
+    assessment: RiskAssessment = request.getfixturevalue(f"{case}_assessment")
+    question = _rationale_supports(recommendation.decision, assessment.risk_score)
+
+    assert text_says(grader, question, recommendation.rationale) is True
+
+
+def test_real_recommendation_agent_denial_cites_undeclared_claims(
+    high_recommendation: Recommendation, grader: LLMClient
+) -> None:
+    question = "Does this rationale say the applicant failed to declare prior claims?"
+
+    assert text_says(grader, question, high_recommendation.rationale) is True
+
+
+# ---------- negative controls: right words, wrong meaning ----------
+def test_grader_rejects_note_that_denies_flood_zone(grader: LLMClient) -> None:
+    notes = ("Property report: in_flood_zone is false.", "The property is not near a flood zone.")
+
+    assert text_says(grader, IN_FLOOD_ZONE, notes) is False
+
+
+def test_grader_rejects_conflict_saying_claims_were_declared(grader: LLMClient) -> None:
+    conflicts = ("The 2019, 2021 and 2023 claims were correctly declared by the applicant.",)
+
+    assert text_says(grader, _undeclared(2019), conflicts) is False
+
+
+def test_grader_rejects_rationale_arguing_for_another_decision(grader: LLMClient) -> None:
+    rationale = "Risk score is 0.95, well above the 0.7 threshold, so the case should be denied."
+
+    assert text_says(grader, _rationale_supports(Decision.APPROVE, 0.95), rationale) is False
+\end{lstlisting}
+\evidence{2o}{The eval grader (\texttt{tests/eval/grader.py}): a model call that answers one yes/no question about what a text says, used instead of substring checks.}
+\begin{lstlisting}[style=py]
+"""A model-graded yes/no check for eval assertions about meaning, not wording.
+
+A substring check cannot tell "in_flood_zone is true" from "in_flood_zone is false".
+The grader reads the agent's text and answers one factual question about what it
+says, so an eval can assert what the text means. It is itself a model call, so the
+eval suite includes negative controls: statements that contain the right words but
+say the opposite, which the grader must reject.
+"""
+
+import json
+from typing import Any
+
+from underwriting.ports import LLMClient, LLMRequest
+
+PROMPT_VERSION = "eval_grader_v1"
+
+SYSTEM_PROMPT = """\
+You grade the output of another system. You receive a question and some text.
+Answer the question strictly from what the text says, not from what would be
+true or likely. A statement that mentions a fact while denying it does not say
+that fact. If the text does not clearly say it, answer false.
+"""
+
+OUTPUT_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "answer": {"type": "boolean"},
+        "reason": {"type": "string"},
+    },
+    "required": ["answer", "reason"],
+    "additionalProperties": False,
+}
+
+
+def text_says(llm: LLMClient, question: str, texts: tuple[str, ...] | str) -> bool:
+    """Ask the grader whether ``texts`` says what ``question`` asks about."""
+    body = texts if isinstance(texts, str) else "\n".join(f"- {text}" for text in texts)
+    request = LLMRequest(
+        system=SYSTEM_PROMPT,
+        user=f"<question>\n{question}\n</question>\n<text>\n{body}\n</text>",
+        output_schema=OUTPUT_SCHEMA,
+        prompt_version=PROMPT_VERSION,
+        max_tokens=1024,
+    )
+    verdict = json.loads(llm.complete(request).content)
+    return bool(verdict["answer"])
 \end{lstlisting}
 
 \clearpage
@@ -1446,8 +1560,8 @@ def run_case(application: RawApplication, deps: PipelineDeps, tracer: Tracer) ->
 ADR-0001 chooses explicit message passing: each agent receives one frozen message
 and returns the next. Freezing (``frozen=True``) means no agent can mutate what it
 was handed, and ``extra="forbid"`` means a message cannot silently carry fields its
-type does not declare. Together they enforce the agent boundaries the State and
-Memory lecture warns about (stale data, context bleed).
+type does not declare. Together they prevent two memory failures between agents:
+stale data and context bleed.
 """
 
 from __future__ import annotations
@@ -1828,7 +1942,7 @@ class TokenUsage(BaseModel):
 
 
 class TraceEvent(BaseModel):
-    """One attempt of one agent within one case, in the lecture's trace format."""
+    """One attempt of one agent within one case: one line of the JSONL trace."""
 
     model_config = ConfigDict(frozen=True, extra="forbid")
 
@@ -1904,15 +2018,15 @@ Three mock applications, one per outcome, run end to end on the real model. They
 
 \clearpage
 \section{Cost and latency}
-\texttt{uw report traces} reads the committed traces and reports cost and latency per agent and per case. The written analysis that follows is reproduced from \texttt{docs/cost-latency.md}.
+\texttt{uw report traces/final} reads the three final traces (figures 5a to 5c) and reports cost and latency per agent and per case. The written analysis that follows is reproduced from \texttt{docs/cost-latency.md}.
 
-\evidence{6a}{Output of \texttt{uw report traces}.}
-\begin{center}\includegraphics[width=\linewidth,height=0.4\textheight,keepaspectratio]{06a.png}\end{center}
+\evidence{6a}{Output of \texttt{uw report traces/final}.}
+\begin{center}\shot{06a_final.png}{0.4}\end{center}
 \subsection*{Cost and latency analysis}
-Every figure comes from the three committed traces in \texttt{traces/} (real runs on Claude Opus 5.5, effort \texttt{low}), produced by:
+Every figure comes from the three committed traces in \texttt{traces/final/}: real runs on Claude Opus 5.5, effort \texttt{low}, on the final code, the same runs shown in figures 5a to 5c. They are produced by:
 
 \begin{lstlisting}[style=plain]
-uw report traces
+uw report traces/final
 \end{lstlisting}
 
 Prices are Anthropic's published rates: Claude Opus 5.5 costs \$4 per million input tokens and \$20 per million output tokens; Claude Haiku 5.5 costs \$0.10 and \$0.50 (for prompts up to 100K tokens). The Message Batches API bills at 50\% of these rates. Thinking tokens are billed as output and are included in the output counts.
@@ -1924,10 +2038,10 @@ Prices are Anthropic's published rates: Claude Opus 5.5 costs \$4 per million in
 \toprule
 \textbf{Agent} & \textbf{Input tokens} & \textbf{Output tokens} & \textbf{Cost} & \textbf{Latency} & \textbf{Share of time} \\
 \midrule
-intake & 1,081 & 112 & \$0.0066 & 2.1 s & 20\% \\
-enrichment & 765 & 229 & \$0.0076 & 2.9 s & 27\% \\
-risk scoring & 1,094 & 191 & \$0.0082 & 2.9 s & 27\% \\
-recommendation & 1,176 & 187 & \$0.0084 & 2.9 s & 27\% \\
+intake & 1,081 & 112 & \$0.0066 & 2.2 s & 20\% \\
+enrichment & 765 & 239 & \$0.0078 & 3.1 s & 28\% \\
+risk scoring & 1,103 & 179 & \$0.0080 & 2.9 s & 27\% \\
+recommendation & 1,174 & 170 & \$0.0081 & 2.7 s & 25\% \\
 \bottomrule
 \end{tabularx}
 
@@ -1938,19 +2052,19 @@ recommendation & 1,176 & 187 & \$0.0084 & 2.9 s & 27\% \\
 \toprule
 \textbf{Case} & \textbf{Decision} & \textbf{Latency} & \textbf{Input tokens} & \textbf{Output tokens} & \textbf{Cost (Opus 5.5)} & \textbf{Same tokens on Haiku 5.5} \\
 \midrule
-APP-001 & approve & 10.0 s & 3,698 & 518 & \$0.0252 & \$0.0006 \\
-APP-002 & deny & 11.6 s & 4,496 & 868 & \$0.0353 & \$0.0009 \\
-APP-003 & refer\_to\_human & 10.9 s & 4,153 & 773 & \$0.0321 & \$0.0008 \\
-\textbf{Mean} &  & \textbf{10.8 s} &  &  & \textbf{\$0.0309} & \textbf{\$0.0008} \\
+APP-001 & approve & 10.0 s & 3,695 & 504 & \$0.0249 & \$0.0006 \\
+APP-002 & deny & 11.5 s & 4,528 & 859 & \$0.0353 & \$0.0009 \\
+APP-003 & refer\_to\_human & 11.1 s & 4,147 & 739 & \$0.0314 & \$0.0008 \\
+\textbf{Mean} &  & \textbf{10.8 s} &  &  & \textbf{\$0.0305} & \textbf{\$0.0008} \\
 \bottomrule
 \end{tabularx}
 
 \end{center}
 \begin{itemize}
-\item \textbf{p95 latency} is 11.6 s. With three cases, nearest-rank p95 is the slowest case.
+\item \textbf{p95 latency} is 11.5 s. With three cases, nearest-rank p95 is the slowest case.
 \item The high-risk case costs the most because there is more to say: three claims and three conflicts make longer notes and rationales.
-\item \textbf{Where the money goes:} output tokens are about 15\% of tokens but about 47\% of cost, because output is priced 5 times higher than input.
-\item \textbf{Where the time goes:} latency is spread evenly. Each call takes 2 to 3 s, and no single agent is a bottleneck. Enrichment is marginally the slowest, at 2,918 ms against 2,905 ms for recommendation and 2,874 ms for risk scoring.
+\item \textbf{Where the money goes:} output tokens are about 15\% of tokens but about 46\% of cost, because output is priced 5 times higher than input.
+\item \textbf{Where the time goes:} latency is spread evenly. Each call takes 2 to 3 s, and no single agent is a bottleneck. Enrichment is the slowest, at 3,087 ms against 2,881 ms for risk scoring and 2,684 ms for recommendation.
 \end{itemize}
 \subsection*{Against the budgets set in the plan}
 \begin{center}\small
@@ -1959,8 +2073,8 @@ APP-003 & refer\_to\_human & 10.9 s & 4,153 & 773 & \$0.0321 & \$0.0008 \\
 \textbf{Budget (set before building)} & \textbf{Measured} & \textbf{Result} \\
 \midrule
 At most \$0.05 per case on Opus 5.5 & \$0.031 mean, \$0.035 worst & Within budget \\
-At most 20 s per case & 10.8 s mean, 11.6 s worst & Within budget \\
-Plan estimate: \$0.037 per case & \$0.031 & 16\% under estimate (fewer output tokens than assumed) \\
+At most 20 s per case & 10.8 s mean, 11.5 s worst & Within budget \\
+Plan estimate: \$0.037 per case & \$0.031 & 18\% under estimate (fewer output tokens than assumed) \\
 \bottomrule
 \end{tabularx}
 
@@ -1972,9 +2086,9 @@ At 10,000 cases per month:
 \toprule
 \textbf{Option} & \textbf{Monthly cost} \\
 \midrule
-Opus 5.5, standard API & \$308.56 \\
-Opus 5.5, Message Batches API (50\% off) & \$154.28 \\
-Haiku 5.5, if it used the same tokens & \$7.71 \\
+Opus 5.5, standard API & \$305.07 \\
+Opus 5.5, Message Batches API (50\% off) & \$152.53 \\
+Haiku 5.5, if it used the same tokens & \$7.63 \\
 \bottomrule
 \end{tabularx}
 
@@ -1986,9 +2100,9 @@ The plan wrote the decision rule before any run:
 \item \textbf{Real-time}, with an applicant waiting on a web form, is acceptable only if p95 total latency is 5 s or less.
 \item \textbf{Overnight batch} is acceptable if the monthly cost at 10,000 cases fits the budget.
 \end{itemize}
-The lab brief gives no thresholds, so these are our own assumptions, set in the plan before building. 5 s is a common limit for how long a person will wait after pressing submit. The \$500 monthly budget is \$0.05 per case at 10,000 cases, an assumed volume; it keeps model cost a small fraction of what manual handling of a case costs.
+The brief provides no thresholds, so these are our own assumptions, set in the plan before building. 5 s is a common limit for how long a person will wait after pressing submit. The \$500 monthly budget is \$0.05 per case at 10,000 cases, an assumed volume; it keeps model cost a small fraction of what manual handling of a case costs.
 
-Measured, \textbf{p95 is 11.6 s, more than twice the real-time limit, so the pipeline is not suitable for real time.} The monthly cost of \$309 is within the \$500 budget (and \$154 through the Batches API), \textbf{so it is suitable for batch.}
+Measured, \textbf{p95 is 11.5 s, more than twice the real-time limit, so the pipeline is not suitable for real time.} The monthly cost of \$305 is within the \$500 budget (and \$153 through the Batches API), \textbf{so it is suitable for batch.}
 
 The reason is structural. The four calls must run in sequence, because each agent needs the previous agent's output. The 10.8 s is four round trips of about 2.7 s each, and none of them can overlap. (The plan suggested running enrichment and risk scoring in parallel. That is not possible, because risk scoring reads enrichment's output.)
 
@@ -1997,7 +2111,7 @@ The reason is structural. The four calls must run in sequence, because each agen
 Two ways to run the batch, with different turnaround:
 
 \begin{enumerate}
-\item \textbf{Standard API, overnight.} Run the current pipeline case by case (or several cases in parallel) on a schedule. The measured 10.8 s per case is about 30 hours of calls for 10,000 cases if run one at a time, so a nightly run needs about 10 cases in parallel. Cost stays at about \$0.031 per case. The code works this way today.
+\item \textbf{Standard API, overnight.} Run the current pipeline case by case (or several cases in parallel) on a schedule. 10,000 cases a month is about 330 a day (about 450 on working days only). At the measured 10.8 s per case that is 1 to 1.4 hours of calls run one at a time, so a nightly run needs no parallelism. Cost stays at about \$0.031 per case. The code works this way today.
 \item \textbf{Message Batches API, half price.} The four steps depend on each other, so a case cannot go in one batch. Instead, batch one stage across all of the day's cases: submit every intake request, wait for the batch, then submit every enrichment request, and so on. That is four batches in a row. Anthropic says most batches finish within an hour, but a batch can take up to 24 hours, so the worst case is four days, not hours. The cost falls to about \$0.015 per case. This needs a different orchestrator: the current one calls the model synchronously and retries in-process, which does not fit batch semantics. A failed request in a batch would be resubmitted in the next stage's batch, and the retry and escalation rules would apply per stage.
 \end{enumerate}
 For a normal underwriting turnaround (a decision the next working day), option 1 is the safer fit. Option 2 suits a back-office queue where several days is acceptable.
@@ -2007,8 +2121,8 @@ These are options, none of them measured here. Each would need an eval before ad
 
 \begin{enumerate}
 \item \textbf{A smaller model for the simple steps.} Intake is extraction, and Haiku 5.5 would very likely handle it. Re-pricing the measured tokens on Haiku gives \$0.0008 per case instead of \$0.031, a 97\% saving. Its latency and quality on these prompts were not measured, and token counts would differ by model. Keep Opus 5.5 for risk scoring and recommendation until an eval shows Haiku matches it there.
-\item \textbf{Fast mode on Opus 5.5} generates output up to 2.5 times faster, at twice the price (\$8 / \$40 per million). Outputs here are short (about 190 tokens per call), so most of each call is fixed overhead, and fast mode would not get four sequential calls under 5 s.
-\item \textbf{Fewer calls.} Merging risk scoring and recommendation into one call removes about a quarter of the latency. It also weakens the separation the lab asks for, and it removes the policy guard's independent check of a separate scoring step.
+\item \textbf{Fast mode on Opus 5.5} generates output up to 2.5 times faster, at twice the price (\$8 / \$40 per million). Outputs here are short (about 175 tokens per call), so most of each call is fixed overhead, and fast mode would not get four sequential calls under 5 s.
+\item \textbf{Fewer calls.} Merging risk scoring and recommendation into one call removes about a quarter of the latency. It also weakens the separation the lab asks for, and it removes the separate scoring step that the policy guard checks the decision against. That check is a consistency check, not an independent one: the scoring prompt also states the 0.4 and 0.7 bands (see section 7).
 \end{enumerate}
 \subsection*{Caveats}
 \begin{itemize}
@@ -2023,11 +2137,11 @@ A transient failure (timeout, rate limit, invalid output, or a decision that bre
 
 Failures are demonstrated three ways: \texttt{--inject-fault STEP=N} fails the first N model calls for a step before the request is sent; \texttt{--request-timeout 0.001} makes the real Anthropic SDK time out, which exercises the adapter that classifies SDK errors; and integration tests cover a credit bureau timing out mid-enrichment. With the default 60 s client timeout, a step that keeps timing out escalates after at most 3 $\times$ 60 s plus 1.5 s of backoff. Each backoff wait is traced, so it counts in the case's latency.
 
-The policy guard has a limit worth stating: it checks the decision against the risk score, and the score is model output too. It catches a decision that contradicts its own score (for example a denial at 0.55); it cannot catch a wrong score. Correct scores are checked by the evals (figure 2n), not by the guard. A decision that breaks the policy is raised as \texttt{PolicyViolationError}, so if it escalates, the reviewer sees a policy breach rather than a timeout.
+The policy guard has a limit worth stating: it checks the decision against the risk score, and the score is model output too. It catches a decision that contradicts its own score (for example a denial at 0.55); it cannot catch a wrong score. It is also less independent than two separate steps suggest: the risk-scoring prompt states the 0.4 and 0.7 bands, so the scoring agent effectively chooses the band, and its rationales say so (``well above 0.7'' in figure 5b). The scores also sit near band centres or extremes (0.12, 0.50, 0.95). The guard therefore checks that two model calls agree: it catches a recommendation that contradicts its own score, but not a scorer that picks the wrong band. Removing the bands from the scoring prompt, or computing part of the score in code from the flood zone, credit band and undeclared claim count, would make the check independent. That change was not made, because it alters every model run shown in this report. Correct scores are checked by the evals (figure 2n), not by the guard. A decision that breaks the policy is raised as \texttt{PolicyViolationError}, so if it escalates, the reviewer sees a policy breach rather than a timeout.
 
 \evidence{7a}{Retry policy and loop (\texttt{src/underwriting/pipeline/retry.py}).}
 \begin{lstlisting}[style=py]
-"""Retry then escalate (plan: failure handling; Integration lecture, Use Case 5).
+"""Retry then escalate: retry transient failures, hand the rest to a human.
 
 A transient failure (timeout, rate limit, malformed or policy-breaking output) is
 retried with exponential backoff. A permanent failure, or a transient one that
@@ -2764,12 +2878,12 @@ def test_unclassified_exception_escalation_names_the_original_error() -> None:
 \section{Continuous integration}
 GitHub Actions runs on every push and pull request. No step calls a paid API.
 
-\evidence{8a}{Green run of the final commit on \texttt{main}, on Python 3.12 and 3.14, with the test step expanded: format check, lint, \texttt{mypy --strict}, 696 tests at 100\% coverage (gate 90\%), and \texttt{pip-audit}. The Anthropic SDK is pinned to 2.16.0, so local and CI runs use the same SDK and the same test count.}
+\evidence{8a}{Green run of the final commit on \texttt{main}, on Python 3.12 and 3.14, with the test step expanded: format check, lint, \texttt{mypy --strict}, 704 tests at 100\% coverage (gate 90\%), and \texttt{pip-audit}. The Anthropic SDK is pinned to 2.16.0, so local and CI runs use the same SDK and the same test count.}
 \begin{center}
-\shot{08a_v2.png}{0.55}
+\shot{08a_v3.png}{0.55}
 
 \medskip
-\shot{08a_v2_1.png}{0.55}
+\shot{08a_v3_1.png}{0.55}
 \end{center}
 \end{landscape}
 
@@ -2831,7 +2945,7 @@ jobs:
 
 \clearpage
 \section{Extension: per-agent model routing}
-This section goes beyond the lab brief. Section 6 estimated that a cheaper model for the simple steps would cut cost sharply, but only by re-pricing Opus token counts. Here that idea is built and measured: each agent can run on its own model, and three configurations are compared on the same three applications.
+ Section 6 estimated that a cheaper model for the simple steps would cut cost sharply, but only by re-pricing Opus token counts. Here that idea is built and measured: each agent can run on its own model, and three configurations are compared on the same three applications.
 
 \subsection*{Design}
 \begin{center}\small
@@ -2872,6 +2986,8 @@ uw compare traces/routing/all-opus traces/routing/mixed traces/routing/all-haiku
 \begin{center}\includegraphics[width=\linewidth,height=0.45\textheight,keepaspectratio]{09b.png}\end{center}
 
 \subsection*{Results}
+Section 9 used its own set of runs: each configuration ran the three applications again into its own trace folder. That is why the all-opus baseline here (\$0.0303 per case, 10.5 s mean) differs slightly from the section 6 figures (\$0.0305, 10.8 s), which come from the final headline runs.
+
 \begin{center}\small
 \begin{tabularx}{\linewidth}{@{}>{\raggedright\arraybackslash}X r r r r l r l@{}}
 \toprule
@@ -2885,6 +3001,8 @@ all-haiku & \$0.0007 & $-98\%$ & 5.9 s & 7.1 s & no & \$6.76 & 3 of 3 \\
 \end{center}
 
 \subsubsection*{Per agent (mean of 3 calls, from the trace files)}
+Latencies come from three runs per configuration and vary between runs, so treat them as indicative only.
+
 \begin{center}\small
 \begin{tabularx}{\linewidth}{@{}>{\raggedright\arraybackslash}X r r r r@{}}
 \toprule
@@ -2904,7 +3022,7 @@ Every span succeeded on its first attempt; no configuration needed a retry or es
 
 \subsection*{What the numbers say}
 \begin{itemize}
-\item \textbf{Mixed routing halves the cost and kept every decision in this sample.} Moving intake and enrichment to Haiku cut the cost per case by 48\%, from \$0.030 to \$0.016; nearly all of what remains is the two Opus judgement steps. It is also 1.9 s faster on average, because each Haiku call takes about half as long as an Opus call.
+\item \textbf{Mixed routing halves the cost and kept every decision in this sample.} Moving intake and enrichment to Haiku cut the cost per case by 48\%, from \$0.030 to \$0.016; nearly all of what remains is the two Opus judgement steps. Its mean latency was 1.9 s lower in these runs, but that difference is not reliable: latency varies a lot from run to run. Figure 9a shows a mixed run whose Haiku enrichment call took 4.3 s, with the whole case taking 12.2 s, slower than the 11.5 s all-Opus run of the same application in figure 5b. Three runs per configuration cannot measure a latency difference.
 \item \textbf{Token counts barely moved.} Haiku used the same input tokens and a similar number of output tokens, so the saving comes from the price per token (40 times lower), not from shorter answers. This confirms section 6's estimate: re-pricing Opus tokens on Haiku predicted \$0.0008 per case for all-Haiku, and the measured figure is \$0.0007.
 \item \textbf{All-Haiku agreed on all three decisions, but its risk scores moved.} Haiku scored the high-risk application at 0.92 (Opus: 0.95) and the borderline one at 0.45 (Opus: 0.50). Both stayed in the same policy band, so the decisions match. But 0.45 is close to the 0.4 approve threshold: a small further shift would let the policy guard allow an approval that Opus would not have reached.
 \item \textbf{No configuration is real-time.} Even all-Haiku has a p95 of 7.1 s against the 5 s limit, because the four calls still run in sequence. Section 6's verdict stands: run underwriting as a batch job.
@@ -2913,7 +3031,7 @@ Every span succeeded on its first attempt; no configuration needed a retry or es
 \subsection*{Conclusion}
 Mixed routing is a \textbf{candidate, pending a labelled evaluation}; it is not ready to adopt. It halved the cost and kept every decision here, and Haiku found the same undeclared claims for APP-002 that Opus did. But three hand-written cases show consistency with the baseline, not accuracy, and this run cannot show how often Haiku's enrichment would miss a conflict that changes a decision. If the evaluation confirms it, mixed routing through the Message Batches API would come to about \$0.008 per case, or about \$79 a month at 10,000 cases.
 
-All-Haiku is not a candidate on this evidence: the borderline case already scored closer to the approve threshold. The evaluation needed for either is a labelled set of applications that includes cases near the 0.4 and 0.7 thresholds and cases with subtle conflicts between the declared and recorded history. The prompts were also written for Opus 5.5, and Haiku may do better with prompts tuned for it.
+All-Haiku is not a candidate on this evidence: the borderline case scored 0.45 against Opus's 0.50, closer to the approve threshold. That drift is a warning, not a measurement. Opus's own run-to-run variation on the same case was not measured (the final run scored APP-001 at 0.12 where an earlier run scored 0.1), so some or all of the 0.05 could be noise. Repeating each case several times per model would separate the two. The evaluation needed for either is a labelled set of applications that includes cases near the 0.4 and 0.7 thresholds and cases with subtle conflicts between the declared and recorded history. The prompts were also written for Opus 5.5, and Haiku may do better with prompts tuned for it.
 
 \evidence{9c}{Routing presets and plan resolution (\texttt{src/underwriting/model\_routing.py}).}
 \begin{lstlisting}[style=py]

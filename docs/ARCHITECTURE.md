@@ -323,7 +323,12 @@ Changes from a review of the submitted report.
 - **Final traces.** `traces/final/` re-runs APP-001 to APP-003 on the final code (enriched case in the recommendation input, backoff events).
 - **Docs.** `cost-latency.md`: where the thresholds come from, the worst-case timeout cost, and how batching would really work (one batch per stage, up to four days worst case). `model-routing.md`: enrichment does affect decisions, and mixed routing is a candidate pending a labelled evaluation.
 
+- **Evals check meaning, not words.** `tests/eval/grader.py` asks a grader model one yes/no question about what a text says. The enrichment evals ask whether the notes say the property is in a flood zone (and that the dry property's notes do not), and whether each undeclared claim is reported as undeclared. Recommendation evals also check that each rationale argues for its decision, cites the score, and that the denial cites the undeclared claims. Three negative controls (right words, wrong meaning) must be rejected. 27 paid evals.
+- **Report corrections.** Batch sizing uses daily volume (about 330 cases a day, about an hour run one at a time). Section 9's latency difference and the all-Haiku score drift are marked as not measurable from three runs.
+
 **Known limits** (documented, not fixed):
+
+- **The policy guard is a consistency check.** The risk-scoring prompt states the 0.4 and 0.7 bands, so the scorer effectively chooses the band and the guard checks that two model calls agree. Removing the bands from the prompt, or computing part of the score in code, would make it independent; not done because it changes every recorded run.
 
 - **Cost under timeouts is a lower bound.** A timed-out attempt is recorded with 0 tokens and $0, because no response arrives. With a short timeout (the 0.001 s demo) the request never reaches the model, so that is exact. With the real 60 s timeout the server may have processed, and billed, the request before the client gave up.
 - **Date of birth is trusted from the model.** National ID and coverage are checked against the form, but date of birth is not checked against the submitted text, and the eval checks it for one applicant only. It does not key any lookup or feed the risk score, so the risk is low.

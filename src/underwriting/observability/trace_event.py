@@ -42,7 +42,7 @@ class TokenUsage(BaseModel):
 
 
 class TraceEvent(BaseModel):
-    """One attempt of one agent within one case, in the lecture's trace format."""
+    """One attempt of one agent within one case: one line of the JSONL trace."""
 
     model_config = ConfigDict(frozen=True, extra="forbid")
 

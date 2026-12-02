@@ -56,7 +56,7 @@ Real runs on 1 December 2026: the three sample applications, once per configurat
 | mixed | $0.0158 | −48% | 8.6 s | 9.1 s | no | $157.92 | 3 of 3 |
 | all-haiku | $0.0007 | −98% | 5.9 s | 7.1 s | no | $6.76 | 3 of 3 |
 
-Per agent, mean of three calls (from the trace files):
+Per agent, mean of three calls (from the trace files). Latencies come from three runs per configuration and vary between runs, so treat them as indicative only:
 
 | Agent | Opus 5.5 cost | Opus 5.5 latency | Haiku 5.5 cost | Haiku 5.5 latency |
 |---|---:|---:|---:|---:|
@@ -69,7 +69,7 @@ Every span succeeded on its first attempt. No configuration needed a retry or es
 
 ### What the numbers say
 
-- **Mixed routing halves the cost and kept every decision in this sample.** Moving intake and enrichment to Haiku cut the cost per case by 48%, from $0.030 to $0.016. All the remaining cost is the two Opus judgement steps. It is also 1.9 s faster on average, because the two Haiku calls take about half as long as the Opus calls.
+- **Mixed routing halves the cost and kept every decision in this sample.** Moving intake and enrichment to Haiku cut the cost per case by 48%, from $0.030 to $0.016. All the remaining cost is the two Opus judgement steps. Its mean latency was 1.9 s lower in these runs, but that difference is not reliable: latency varies a lot from run to run. The mixed APP-002 trace shows a mixed run whose Haiku enrichment call took 4.3 s, with the whole case taking 12.2 s, slower than the 11.5 s all-Opus final run of the same application. Three runs per configuration cannot measure a latency difference.
 - **Token counts barely moved.** Haiku used the same input tokens and a similar number of output tokens, so the saving comes from the price per token (40 times lower), not from shorter answers. That supports M6's estimate: re-pricing Opus tokens on Haiku predicted $0.0008 per case for all-Haiku, and the measured figure is $0.0007.
 - **All-Haiku agreed on all three decisions too, but its risk scores moved.** Haiku scored APP-002 at 0.92 (Opus: 0.95) and APP-003 at 0.45 (Opus: 0.50). Both landed in the same policy band, so the decisions match. But 0.45 is close to the 0.4 approve threshold. A small shift on a borderline case would change the band, and the policy guard would then allow an approval that Opus would not have reached. Three cases cannot show how often that happens.
 - **No configuration is real-time.** Even all-Haiku has a p95 of 7.1 s against the 5 s limit, because the four calls still run in sequence. M6's verdict stands: run underwriting as a batch job.
@@ -78,7 +78,7 @@ Every span succeeded on its first attempt. No configuration needed a retry or es
 
 Mixed routing is a **candidate, pending a labelled evaluation**. It is not ready to adopt. It halved the cost and kept every decision here, and Haiku found the same undeclared claims for APP-002 that Opus did. But three hand-written cases show consistency with the baseline, not accuracy, and this run cannot show how often Haiku's enrichment would miss a conflict that changes a decision. If the evaluation confirms it, mixed routing through the Message Batches API would come to about $0.008 per case, or about $79 a month at 10,000 cases.
 
-All-Haiku is not a candidate on this evidence: the borderline case already scored closer to the approve threshold. The evaluation needed for either is a labelled set of applications that includes cases near the 0.4 and 0.7 thresholds and cases with subtle conflicts between the declared and recorded history.
+All-Haiku is not a candidate on this evidence: the borderline case scored 0.45 against Opus's 0.50, closer to the approve threshold. That drift is a warning, not a measurement. Opus's own run-to-run variation on the same case was not measured (the final run scored APP-001 at 0.12 where an earlier run scored 0.1), so some or all of the 0.05 could be noise. Repeating each case several times per model would separate the two. The evaluation needed for either is a labelled set of applications that includes cases near the 0.4 and 0.7 thresholds and cases with subtle conflicts between the declared and recorded history.
 
 ## Caveats
 

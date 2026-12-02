@@ -2,8 +2,11 @@
 
 The real model runs on known mock records for a low-risk, a borderline and a
 high-risk applicant. Each assertion checks a correct outcome, not just a non-empty
-one: the specific undeclared claims are found, the score lands in the right
-policy band, and the decision matches the band (refer included, the hardest one).
+one: each undeclared claim is reported as undeclared, the score lands in the right
+policy band, and the decision and its rationale match the case (refer included).
+Free-text outputs are checked for what they mean, by a grader model answering one
+yes/no question (``tests/eval/grader.py``), never by looking for a word. Negative
+controls prove the grader rejects text that has the right words but the wrong meaning.
 Deselected by default and in CI. Run locally with:
     pytest -m slow -rs tests/eval
 """
@@ -14,6 +17,7 @@ from datetime import date
 import pytest
 from dotenv import load_dotenv
 
+from tests.eval.grader import text_says
 from underwriting.adapters.mock_sources import (
     BORDERLINE_ID,
     HIGH_RISK_ID,
@@ -79,16 +83,23 @@ BORDERLINE_PROFILE = ApplicantProfile(
     ),
 )
 
-UNDECLARED_CLAIM_YEARS = {"2019", "2021", "2023"}  # the high-risk applicant's mock claims
+UNDECLARED_CLAIM_YEARS = (2019, 2021, 2023)  # the high-risk applicant's mock claims
+
+IN_FLOOD_ZONE = "Do these notes state that the property IS in a flood zone?"
 
 
-def _years_mentioned(texts: tuple[str, ...]) -> set[str]:
-    joined = " ".join(texts)
-    return {year for year in UNDECLARED_CLAIM_YEARS if year in joined}
+def _undeclared(year: int) -> str:
+    return (
+        f"Does any statement say that a {year} claim appears in the records but was "
+        "NOT declared by the applicant?"
+    )
 
 
-def _mentions(texts: tuple[str, ...], word: str) -> bool:
-    return any(word in text.lower() for text in texts)
+def _rationale_supports(decision: Decision, score: float) -> str:
+    return (
+        f"Does this rationale argue for the decision '{decision.value}', and does it "
+        f"cite the risk score {score}?"
+    )
 
 
 def _enrich(profile: ApplicantProfile, llm: LLMClient) -> EnrichedCase:
@@ -101,6 +112,11 @@ def _enrich(profile: ApplicantProfile, llm: LLMClient) -> EnrichedCase:
 @pytest.fixture(scope="module")
 def llm() -> LLMClient:
     return build_llm(configured_default_model())
+
+
+@pytest.fixture(scope="module")
+def grader(llm: LLMClient) -> LLMClient:
+    return llm
 
 
 @pytest.fixture(scope="module")
@@ -156,17 +172,26 @@ def borderline_recommendation(
 
 # ---------- enrichment ----------
 def test_real_enrichment_agent_notes_flood_zone_for_flood_zone_property(
-    high_case: EnrichedCase,
+    high_case: EnrichedCase, grader: LLMClient
 ) -> None:
-    assert _mentions(high_case.risk_notes, "flood") is True
+    assert text_says(grader, IN_FLOOD_ZONE, high_case.risk_notes) is True
+
+
+def test_real_enrichment_agent_does_not_place_dry_property_in_flood_zone(
+    low_case: EnrichedCase, grader: LLMClient
+) -> None:
+    assert text_says(grader, IN_FLOOD_ZONE, low_case.risk_notes) is False
 
 
 def test_real_enrichment_agent_clean_applicant_has_no_conflicts(low_case: EnrichedCase) -> None:
     assert low_case.conflicts_with_declared == ()
 
 
-def test_real_enrichment_agent_finds_each_undeclared_claim(high_case: EnrichedCase) -> None:
-    assert _years_mentioned(high_case.conflicts_with_declared) == UNDECLARED_CLAIM_YEARS
+@pytest.mark.parametrize("year", UNDECLARED_CLAIM_YEARS, ids=str)
+def test_real_enrichment_agent_reports_each_undeclared_claim(
+    high_case: EnrichedCase, grader: LLMClient, year: int
+) -> None:
+    assert text_says(grader, _undeclared(year), high_case.conflicts_with_declared) is True
 
 
 def test_real_enrichment_agent_declared_claim_is_not_a_conflict(
@@ -195,7 +220,8 @@ def test_real_risk_scoring_agent_scores_borderline_applicant_in_refer_band(
 def test_real_risk_scoring_agent_names_flood_risk_for_flood_zone_applicant(
     high_assessment: RiskAssessment,
 ) -> None:
-    assert _mentions(high_assessment.risk_factors, "flood") is True
+    # risk_factors are labels for what raised the score, so a flood label is a flood risk.
+    assert any("flood" in factor for factor in high_assessment.risk_factors) is True
 
 
 # ---------- recommendation ----------
@@ -215,3 +241,41 @@ def test_real_recommendation_agent_refers_borderline_applicant(
     borderline_recommendation: Recommendation,
 ) -> None:
     assert borderline_recommendation.decision is Decision.REFER_TO_HUMAN
+
+
+@pytest.mark.parametrize("case", ["low", "high", "borderline"], ids=str)
+def test_real_recommendation_agent_rationale_supports_its_decision(
+    case: str, request: pytest.FixtureRequest, grader: LLMClient
+) -> None:
+    recommendation: Recommendation = request.getfixturevalue(f"{case}_recommendation")
+    assessment: RiskAssessment = request.getfixturevalue(f"{case}_assessment")
+    question = _rationale_supports(recommendation.decision, assessment.risk_score)
+
+    assert text_says(grader, question, recommendation.rationale) is True
+
+
+def test_real_recommendation_agent_denial_cites_undeclared_claims(
+    high_recommendation: Recommendation, grader: LLMClient
+) -> None:
+    question = "Does this rationale say the applicant failed to declare prior claims?"
+
+    assert text_says(grader, question, high_recommendation.rationale) is True
+
+
+# ---------- negative controls: right words, wrong meaning ----------
+def test_grader_rejects_note_that_denies_flood_zone(grader: LLMClient) -> None:
+    notes = ("Property report: in_flood_zone is false.", "The property is not near a flood zone.")
+
+    assert text_says(grader, IN_FLOOD_ZONE, notes) is False
+
+
+def test_grader_rejects_conflict_saying_claims_were_declared(grader: LLMClient) -> None:
+    conflicts = ("The 2019, 2021 and 2023 claims were correctly declared by the applicant.",)
+
+    assert text_says(grader, _undeclared(2019), conflicts) is False
+
+
+def test_grader_rejects_rationale_arguing_for_another_decision(grader: LLMClient) -> None:
+    rationale = "Risk score is 0.95, well above the 0.7 threshold, so the case should be denied."
+
+    assert text_says(grader, _rationale_supports(Decision.APPROVE, 0.95), rationale) is False
