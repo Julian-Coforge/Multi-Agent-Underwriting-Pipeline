@@ -385,6 +385,62 @@ def test_main_unknown_routing_preset_is_usage_error(tmp_path: Path) -> None:
         _run_routed(tmp_path, "--routing", "all-sonnet")
 
 
+# ---------- model fallback (M13) ----------
+FALLBACK = ("--fallback-model", HAIKU_MODEL)
+
+
+def test_main_fallback_answers_a_step_whose_model_timed_out(tmp_path: Path) -> None:
+    _run_routed(tmp_path, *FALLBACK, "--inject-fault", "risk_scoring=1")
+
+    assert _traced_models(tmp_path) == [FAKE_MODEL, FAKE_MODEL, HAIKU_MODEL, FAKE_MODEL]
+
+
+def test_main_fallback_avoids_the_retry(tmp_path: Path) -> None:
+    _run_routed(tmp_path, *FALLBACK, "--inject-fault", "risk_scoring=1")
+
+    assert len(_traced_models(tmp_path)) == 4
+
+
+def test_main_fallback_reason_is_shown_in_the_trace(tmp_path: Path) -> None:
+    output = _run_routed(tmp_path, *FALLBACK, "--show-trace", "--inject-fault", "risk_scoring=1")[1]
+
+    assert "fallback: claude-opus-5-5 failed: injected fault" in output
+
+
+def test_main_fallback_recovers_where_retries_alone_would_escalate(tmp_path: Path) -> None:
+    output = _run_routed(tmp_path, *FALLBACK, "--inject-fault", "risk_scoring=3")[1]
+
+    assert '"decision": "approve"' in output
+
+
+def test_main_prints_the_fallback_model(tmp_path: Path) -> None:
+    output = _run_routed(tmp_path, *FALLBACK)[1]
+
+    assert "fallback  claude-haiku-5-5" in output
+
+
+def test_main_without_fallback_prints_no_fallback_line(tmp_path: Path) -> None:
+    assert "fallback  " not in _run_routed(tmp_path)[1]
+
+
+def test_main_without_fallback_injected_fault_still_retries(tmp_path: Path) -> None:
+    _run_routed(tmp_path, "--inject-fault", "risk_scoring=1")
+
+    # intake, enrichment, risk_scoring retry, backoff, risk_scoring ok, recommendation
+    assert len(_traced_models(tmp_path)) == 6
+
+
+def test_main_intake_step_with_fallback_uses_the_planned_model(tmp_path: Path) -> None:
+    output = _run_routed(tmp_path, "--step", "intake", *FALLBACK)[1]
+
+    assert "model claude-opus-5-5" in output
+
+
+def test_main_unpriced_fallback_model_is_usage_error(tmp_path: Path) -> None:
+    with pytest.raises(SystemExit):
+        _run_routed(tmp_path, "--fallback-model", "claude-unknown-1")
+
+
 # ---------- compare (M9) ----------
 def _compare(tmp_path: Path, *folders: str) -> tuple[int, str]:
     out = io.StringIO()

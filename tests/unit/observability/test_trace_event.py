@@ -56,3 +56,15 @@ def test_token_usage_of_computes_total() -> None:
 def test_token_usage_inconsistent_total_is_rejected() -> None:
     with pytest.raises(ValidationError):
         TokenUsage(input=1, output=1, total=5)
+
+
+# ---------- fallback_from (M13) ----------
+def test_trace_event_without_fallback_field_still_loads() -> None:
+    # Traces written before M13 have no fallback_from key; they must still load.
+    assert TraceEvent.model_validate(EVENT).fallback_from is None
+
+
+def test_trace_event_keeps_fallback_reason() -> None:
+    event = TraceEvent.model_validate({**EVENT, "fallback_from": "claude-opus-5-5 failed: x"})
+
+    assert event.fallback_from == "claude-opus-5-5 failed: x"

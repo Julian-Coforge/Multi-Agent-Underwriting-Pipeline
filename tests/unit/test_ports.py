@@ -27,3 +27,9 @@ def test_llm_response_keeps_token_counts() -> None:
     response = LLMResponse(content="{}", input_tokens=712, output_tokens=214, model="m")
 
     assert (response.input_tokens, response.output_tokens) == (712, 214)
+
+
+def test_llm_response_is_not_a_fallback_by_default() -> None:
+    response = LLMResponse(content="{}", input_tokens=1, output_tokens=1, model="m")
+
+    assert response.fallback_from is None
