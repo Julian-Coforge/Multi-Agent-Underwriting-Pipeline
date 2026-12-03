@@ -6,6 +6,7 @@ from underwriting.domain.errors import PolicyViolationError
 from underwriting.domain.models import EnrichedCase, Recommendation, RiskAssessment
 from underwriting.domain.policy import allowed_decisions
 from underwriting.ports import LLMClient, LLMRequest
+from underwriting.prompts import escape_tags
 from underwriting.prompts import recommendation as prompt
 
 AGENT = "recommendation"
@@ -15,7 +16,8 @@ def build_recommendation_request(assessment: RiskAssessment, case: EnrichedCase)
     return LLMRequest(
         system=prompt.SYSTEM_PROMPT,
         user=prompt.USER_TEMPLATE.format(
-            assessment=assessment.model_dump_json(), case=masked_case_json(case)
+            assessment=escape_tags(assessment.model_dump_json()),
+            case=escape_tags(masked_case_json(case)),
         ),
         output_schema=prompt.OUTPUT_SCHEMA,
         prompt_version=prompt.PROMPT_VERSION,

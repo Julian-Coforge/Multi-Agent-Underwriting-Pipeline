@@ -108,7 +108,7 @@ def test_enrichment_agent_passes_prompt_version_to_llm() -> None:
 
     _enrich(llm)
 
-    assert llm.requests[0].prompt_version == "enrichment_v1"
+    assert llm.requests[0].prompt_version == "enrichment_v2"
 
 
 # ---------- no postcode (cover not priced on a property) ----------

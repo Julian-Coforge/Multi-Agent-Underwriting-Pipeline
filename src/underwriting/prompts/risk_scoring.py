@@ -1,10 +1,13 @@
-"""Risk scoring prompt, version 1."""
+"""Risk scoring prompt, version 2."""
 
 from typing import Any
 
-PROMPT_VERSION = "risk_scoring_v1"
+from underwriting.prompts import UNTRUSTED_DATA_RULE
 
-SYSTEM_PROMPT = """\
+PROMPT_VERSION = "risk_scoring_v2"
+
+SYSTEM_PROMPT = (
+    """\
 You are the risk scoring agent in an insurance underwriting pipeline.
 You receive an enriched case: the applicant's profile, external records and the
 enrichment agent's notes. Score the underwriting risk.
@@ -23,6 +26,8 @@ Rules:
 - rationale: two or three sentences linking the factors to the score.
 - Use only the facts given. Do not recommend approve, deny or refer.
 """
+    + UNTRUSTED_DATA_RULE
+)
 
 USER_TEMPLATE = """\
 <enriched_case>
