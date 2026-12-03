@@ -28,7 +28,7 @@ uw report traces
 uw run --show-trace --trace-dir /tmp/uw --inject-fault risk_scoring=3 data/applications/app_001_low_risk.json
 uw run --routing mixed --trace-dir traces/routing/mixed data/applications/app_001_low_risk.json
 uw compare traces/routing/all-opus traces/routing/mixed traces/routing/all-haiku
-uw run --show-trace --trace-dir /tmp/uw --fallback-model claude-haiku-5-5 --inject-fault risk_scoring=1 data/applications/app_001_low_risk.json
+uw run --show-trace --trace-dir /tmp/uw --fallback-model claude-haiku-5-5 --inject-fault enrichment=1 data/applications/app_001_low_risk.json
 ```
 
 `--step intake` runs the intake agent alone and prints the extracted profile (national ID masked), the token counts and the cost.

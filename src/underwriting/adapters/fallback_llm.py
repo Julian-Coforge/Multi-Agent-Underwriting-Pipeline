@@ -1,5 +1,12 @@
 """Model fallback (M13): a second model answers when the planned one fails transiently.
 
+Only intake and enrichment fall back (``FALLBACK_STEPS``). Risk scoring and
+recommendation make the judgement, and the routing comparison found the cheaper
+model not trusted there (it scored the borderline case 0.45 against Opus's 0.50,
+next to the 0.4 band edge). A transient failure on a judgement step is therefore
+retried on the planned model and then referred to a human, never answered by a
+different model.
+
 ``FallbackLLM`` wraps the planned model's client. If that call raises a
 ``TransientError`` (timeout, rate limit, overload, server error), the same request
 goes to the fallback model in the same attempt, so the step can succeed without a
@@ -18,7 +25,7 @@ output is retried by the retry policy, not handed to the fallback model.
 """
 
 import dataclasses
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 
 from underwriting.domain.errors import TransientError
 from underwriting.ports import LLMClient, LLMRequest, LLMResponse
@@ -44,23 +51,30 @@ class FallbackLLM:
             return dataclasses.replace(response, fallback_from=reason)
 
 
-def with_fallback(
+FALLBACK_STEPS = frozenset({"intake", "enrichment"})
+
+
+def fallback_clients_by_step(
+    plan: Mapping[str, str],
     primary_for_model: Callable[[str], LLMClient],
     fallback_for_model: Callable[[str], LLMClient],
     fallback_model: str,
-) -> Callable[[str], LLMClient]:
-    """Turn a per-model client factory into one whose clients fall back to ``fallback_model``.
+) -> dict[str, LLMClient]:
+    """Give each planned step its client, with fallback only for ``FALLBACK_STEPS``.
 
-    Pass the result to ``routed_llm``. A step already planned on the fallback model
-    gets a plain client: falling back to the same model would only repeat the call.
+    Pass the result to ``ModelRoutingLLM``. Steps planned on the same model share
+    one primary client. A fallback step already planned on the fallback model gets
+    a plain client: falling back to the same model would only repeat the call.
     ``primary_for_model`` and ``fallback_for_model`` are separate so a demo can inject
     faults into the planned model while the fallback stays healthy.
     """
-
-    def build(model: str) -> LLMClient:
-        primary = primary_for_model(model)
-        if model == fallback_model:
-            return primary
-        return FallbackLLM(primary, model, fallback_for_model(fallback_model))
-
-    return build
+    primaries = {model: primary_for_model(model) for model in dict.fromkeys(plan.values())}
+    fallback = fallback_for_model(fallback_model)
+    clients: dict[str, LLMClient] = {}
+    for step, model in plan.items():
+        primary = primaries[model]
+        if step in FALLBACK_STEPS and model != fallback_model:
+            clients[step] = FallbackLLM(primary, model, fallback)
+        else:
+            clients[step] = primary
+    return clients

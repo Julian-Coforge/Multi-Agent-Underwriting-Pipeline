@@ -11,7 +11,7 @@ Usage:
     uw run --model intake=claude-haiku-5-5 <file>                    (override one agent's model)
     uw compare traces/routing/all-opus traces/routing/mixed          (first folder is the baseline)
     uw run --show-trace --request-timeout 0.001 <file>               (a real SDK timeout, escalates)
-    uw run --show-trace --fallback-model claude-haiku-5-5 --inject-fault risk_scoring=1 <file>
+    uw run --show-trace --fallback-model claude-haiku-5-5 --inject-fault enrichment=1 <file>
                                        (Opus times out once, Haiku answers; no retry needed)
 """
 
@@ -24,7 +24,7 @@ from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any, TextIO, cast
 
-from underwriting.adapters.fallback_llm import with_fallback
+from underwriting.adapters.fallback_llm import fallback_clients_by_step
 from underwriting.adapters.fault_injection import FaultInjectingLLM
 from underwriting.adapters.jsonl_trace_sink import JsonlTraceSink
 from underwriting.adapters.mock_sources import (
@@ -32,7 +32,7 @@ from underwriting.adapters.mock_sources import (
     InMemoryCreditBureau,
     InMemoryPropertyData,
 )
-from underwriting.adapters.model_router import routed_llm
+from underwriting.adapters.model_router import ModelRoutingLLM, routed_llm
 from underwriting.adapters.system_clock import SystemClock
 from underwriting.adapters.system_sleeper import SystemSleeper
 from underwriting.agents.intake import intake_agent
@@ -193,7 +193,9 @@ def build_pipeline_llm(
 
     Without a fallback, injected faults wrap the routed client, as in M7: they cost
     attempts and show retry then escalate. With a fallback, they hit only the planned
-    model, so the demo shows the fallback model stepping in within the same attempt.
+    model, so on intake or enrichment the demo shows the fallback model stepping in
+    within the same attempt; on risk scoring or recommendation, which never fall back,
+    they still show retry then escalate.
     """
     if fallback_model is None:
         routed = routed_llm(plan, client_for_model)
@@ -203,7 +205,9 @@ def build_pipeline_llm(
         if faults
         else client_for_model
     )
-    return routed_llm(plan, with_fallback(primary_for_model, client_for_model, fallback_model))
+    return ModelRoutingLLM(
+        fallback_clients_by_step(plan, primary_for_model, client_for_model, fallback_model)
+    )
 
 
 def _fault(value: str) -> tuple[str, int]:
@@ -289,9 +293,10 @@ def _parser() -> argparse.ArgumentParser:
         default=None,
         metavar="MODEL",
         help=(
-            "if an agent's planned model fails transiently (timeout, rate limit, overload), "
-            "send the same request to MODEL in the same attempt; default: no fallback, so the "
-            "retry policy handles the failure"
+            "if intake or enrichment's planned model fails transiently (timeout, rate limit, "
+            "overload), send the same request to MODEL in the same attempt; risk scoring and "
+            "recommendation never fall back; default: no fallback, so the retry policy "
+            "handles the failure"
         ),
     )
     report = commands.add_parser("report", help="cost and latency analysis from trace files")
