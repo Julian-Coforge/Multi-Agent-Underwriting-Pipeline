@@ -5,7 +5,7 @@ from collections.abc import Mapping
 
 import pytest
 
-from tests.fakes import ExplodingPropertyData, ScriptedLLM
+from tests.fakes import ExplodingLLM, ExplodingPropertyData, ScriptedLLM
 from tests.samples import CLAIMS, CREDIT, MASKED_NATIONAL_ID, NATIONAL_ID, PROFILE, PROPERTY
 from underwriting.adapters.mock_sources import (
     InMemoryClaimsHistory,
@@ -14,7 +14,7 @@ from underwriting.adapters.mock_sources import (
 )
 from underwriting.agents.enrichment import enrichment_agent
 from underwriting.domain.errors import PermanentError, TransientError
-from underwriting.domain.models import ApplicantProfile, EnrichedCase
+from underwriting.domain.models import ApplicantProfile, CoverageType, EnrichedCase
 
 NOTES = {
     "risk_notes": ["Credit band A, no defaults.", "Brick house built 2004, not in a flood zone."],
@@ -24,6 +24,17 @@ NOTES = {
 CREDIT_BUREAU = InMemoryCreditBureau({NATIONAL_ID: CREDIT})
 CLAIMS_HISTORY = InMemoryClaimsHistory({NATIONAL_ID: CLAIMS})
 PROPERTY_DATA = InMemoryPropertyData({"02139": PROPERTY})
+
+# Home cover is priced on the property, so these profiles have no property record.
+UNREGISTERED_POSTCODE = "99999"
+HOME_PROFILE_UNREGISTERED = PROFILE.model_copy(update={"property_postcode": UNREGISTERED_POSTCODE})
+HOME_PROFILE_NO_POSTCODE = PROFILE.model_copy(update={"property_postcode": None})
+AUTO_PROFILE_NO_POSTCODE = PROFILE.model_copy(
+    update={"coverage_type": CoverageType.AUTO, "property_postcode": None}
+)
+AUTO_PROFILE_UNREGISTERED = PROFILE.model_copy(
+    update={"coverage_type": CoverageType.AUTO, "property_postcode": UNREGISTERED_POSTCODE}
+)
 
 
 def _enrich(llm: ScriptedLLM, profile: ApplicantProfile = PROFILE) -> EnrichedCase:
@@ -100,19 +111,43 @@ def test_enrichment_agent_passes_prompt_version_to_llm() -> None:
     assert llm.requests[0].prompt_version == "enrichment_v1"
 
 
-# ---------- no postcode ----------
-def test_enrichment_agent_without_postcode_has_no_property_report() -> None:
-    profile = PROFILE.model_copy(update={"property_postcode": None})
-
-    assert _enrich(_llm_returning(NOTES), profile).property_report is None
+# ---------- no postcode (cover not priced on a property) ----------
+def test_enrichment_agent_auto_cover_without_postcode_has_no_property_report() -> None:
+    assert _enrich(_llm_returning(NOTES), AUTO_PROFILE_NO_POSTCODE).property_report is None
 
 
-def test_enrichment_agent_without_postcode_skips_property_lookup() -> None:
-    profile = PROFILE.model_copy(update={"property_postcode": None})
-
+def test_enrichment_agent_auto_cover_without_postcode_skips_property_lookup() -> None:
     enrichment_agent(  # raises if property data is called
-        profile, _llm_returning(NOTES), CREDIT_BUREAU, CLAIMS_HISTORY, ExplodingPropertyData()
+        AUTO_PROFILE_NO_POSTCODE,
+        _llm_returning(NOTES),
+        CREDIT_BUREAU,
+        CLAIMS_HISTORY,
+        ExplodingPropertyData(),
     )
+
+
+def test_enrichment_agent_auto_cover_with_unregistered_postcode_has_no_property_report() -> None:
+    assert _enrich(_llm_returning(NOTES), AUTO_PROFILE_UNREGISTERED).property_report is None
+
+
+# ---------- home cover needs a property record ----------
+# Without one the model would score a home with no hazard data at all, so the case
+# goes to a human instead. A retry cannot create a missing record: permanent.
+def test_enrichment_agent_home_cover_with_unregistered_postcode_raises_permanent_error() -> None:
+    with pytest.raises(PermanentError):
+        _enrich(_llm_returning(NOTES), HOME_PROFILE_UNREGISTERED)
+
+
+def test_enrichment_agent_home_cover_without_postcode_raises_permanent_error() -> None:
+    with pytest.raises(PermanentError):
+        _enrich(_llm_returning(NOTES), HOME_PROFILE_NO_POSTCODE)
+
+
+def test_enrichment_agent_home_cover_without_property_record_does_not_call_llm() -> None:
+    with pytest.raises(PermanentError):  # ExplodingLLM fails the test if it is reached
+        enrichment_agent(
+            HOME_PROFILE_UNREGISTERED, ExplodingLLM(), CREDIT_BUREAU, CLAIMS_HISTORY, PROPERTY_DATA
+        )
 
 
 # ---------- failure paths ----------

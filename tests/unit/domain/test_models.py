@@ -11,6 +11,7 @@ from underwriting.domain.models import (
     CoverageType,
     CreditReport,
     Decision,
+    DeclaredClaim,
     EnrichedCase,
     Escalation,
     RawApplication,
@@ -84,6 +85,65 @@ def test_enriched_case_carries_profile_unchanged() -> None:
     )
 
     assert case.profile == PROFILE
+
+
+# ---------- untrusted input: application ID ----------
+# The application ID names the trace file, so it must never carry a path.
+@pytest.mark.parametrize(
+    "application_id",
+    ["../../escaped", "APP/001", "APP\\001", "APP 001", "APP-001.jsonl", "A" * 65],
+    ids=["parent-dirs", "slash", "backslash", "space", "dot", "too-long"],
+)
+def test_raw_application_id_outside_safe_format_raises(application_id: str) -> None:
+    with pytest.raises(ValidationError):
+        RawApplication(application_id=application_id, submitted_text="hi")
+
+
+@pytest.mark.parametrize(
+    "application_id",
+    ["APP-001", "app_2", "A" * 64],
+    ids=["dash", "underscore", "max-length"],
+)
+def test_raw_application_id_in_safe_format_is_accepted(application_id: str) -> None:
+    assert (
+        RawApplication(application_id=application_id, submitted_text="hi").application_id
+        == application_id
+    )
+
+
+# ---------- untrusted input: length limits ----------
+# Free text flows into later prompts, so its size is capped at the boundary.
+def test_raw_application_text_over_20000_characters_raises() -> None:
+    with pytest.raises(ValidationError):
+        RawApplication(application_id="APP-001", submitted_text="a" * 20_001)
+
+
+def test_raw_application_text_of_20000_characters_is_accepted() -> None:
+    text = "a" * 20_000
+
+    assert RawApplication(application_id="APP-001", submitted_text=text).submitted_text == text
+
+
+def test_applicant_profile_full_name_over_200_characters_raises() -> None:
+    with pytest.raises(ValidationError):
+        ApplicantProfile.model_validate({**PROFILE.model_dump(), "full_name": "a" * 201})
+
+
+def test_applicant_profile_full_name_of_200_characters_is_accepted() -> None:
+    profile = ApplicantProfile.model_validate({**PROFILE.model_dump(), "full_name": "a" * 200})
+
+    assert profile.full_name == "a" * 200
+
+
+def test_declared_claim_description_over_500_characters_raises() -> None:
+    with pytest.raises(ValidationError):
+        DeclaredClaim(year=2020, amount_usd=1_000, description="a" * 501)
+
+
+def test_declared_claim_description_of_500_characters_is_accepted() -> None:
+    claim = DeclaredClaim(year=2020, amount_usd=1_000, description="a" * 500)
+
+    assert claim.description == "a" * 500
 
 
 # ---------- case result invariant ----------
