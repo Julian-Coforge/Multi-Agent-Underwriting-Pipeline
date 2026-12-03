@@ -3,8 +3,9 @@
 A substring check cannot tell "in_flood_zone is true" from "in_flood_zone is false".
 The grader reads the agent's text and answers one factual question about what it
 says, so an eval can assert what the text means. It is itself a model call, so the
-eval suite includes negative controls: statements that contain the right words but
-say the opposite, which the grader must reject.
+eval suite includes controls: negative controls contain the right words but say the
+opposite, which the grader must reject; positive controls say the right thing in other
+words, which it must accept, so a grader that always answers "no" fails.
 """
 
 import json

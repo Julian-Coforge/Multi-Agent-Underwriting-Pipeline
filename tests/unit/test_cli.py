@@ -390,27 +390,40 @@ FALLBACK = ("--fallback-model", HAIKU_MODEL)
 
 
 def test_main_fallback_answers_a_step_whose_model_timed_out(tmp_path: Path) -> None:
-    _run_routed(tmp_path, *FALLBACK, "--inject-fault", "risk_scoring=1")
+    _run_routed(tmp_path, *FALLBACK, "--inject-fault", "enrichment=1")
 
-    assert _traced_models(tmp_path) == [FAKE_MODEL, FAKE_MODEL, HAIKU_MODEL, FAKE_MODEL]
+    assert _traced_models(tmp_path) == [FAKE_MODEL, HAIKU_MODEL, FAKE_MODEL, FAKE_MODEL]
 
 
 def test_main_fallback_avoids_the_retry(tmp_path: Path) -> None:
-    _run_routed(tmp_path, *FALLBACK, "--inject-fault", "risk_scoring=1")
+    _run_routed(tmp_path, *FALLBACK, "--inject-fault", "enrichment=1")
 
     assert len(_traced_models(tmp_path)) == 4
 
 
 def test_main_fallback_reason_is_shown_in_the_trace(tmp_path: Path) -> None:
-    output = _run_routed(tmp_path, *FALLBACK, "--show-trace", "--inject-fault", "risk_scoring=1")[1]
+    output = _run_routed(tmp_path, *FALLBACK, "--show-trace", "--inject-fault", "enrichment=1")[1]
 
     assert "fallback: claude-opus-5-5 failed: injected fault" in output
 
 
 def test_main_fallback_recovers_where_retries_alone_would_escalate(tmp_path: Path) -> None:
-    output = _run_routed(tmp_path, *FALLBACK, "--inject-fault", "risk_scoring=3")[1]
+    output = _run_routed(tmp_path, *FALLBACK, "--inject-fault", "enrichment=3")[1]
 
     assert '"decision": "approve"' in output
+
+
+def test_main_fallback_set_risk_scoring_fault_still_retries(tmp_path: Path) -> None:
+    _run_routed(tmp_path, *FALLBACK, "--inject-fault", "risk_scoring=1")
+
+    # intake, enrichment, risk_scoring retry, backoff, risk_scoring ok, recommendation
+    assert len(_traced_models(tmp_path)) == 6
+
+
+def test_main_fallback_set_risk_scoring_at_limit_refers_to_human(tmp_path: Path) -> None:
+    output = _run_routed(tmp_path, *FALLBACK, "--inject-fault", "risk_scoring=3")[1]
+
+    assert '"decision": "refer_to_human"' in output
 
 
 def test_main_prints_the_fallback_model(tmp_path: Path) -> None:

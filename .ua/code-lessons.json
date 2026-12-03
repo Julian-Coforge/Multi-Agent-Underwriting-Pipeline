@@ -1,0 +1,2265 @@
+{
+  "version": 1,
+  "generatedAt": "2026-12-03T15:38:25Z",
+  "files": {
+    "README.md": {
+      "overview": "The project's front door. It describes the four-agent underwriting pipeline (intake, enrichment, risk scoring, recommendation), shows how to install it and drive the `uw` CLI, lists the CI-equivalent checks, and maps the source layout. It is the first stop in the tour and links to the plan, the ADR and the cost and routing analyses.",
+      "sections": [
+        {
+          "title": "Pitch and pointers",
+          "lineRange": [
+            1,
+            6
+          ],
+          "explanation": "States the whole design in one paragraph: four agents, one Claude call each, state shared by explicit message passing (linking ADR-0001), every step traced, failures retried then escalated to a human. Those four ideas are the threads the rest of the tour follows.",
+          "tourOrder": 1
+        },
+        {
+          "title": "Setup",
+          "lineRange": [
+            7,
+            18
+          ],
+          "explanation": "Python 3.12+, an editable install with dev extras, and a `.env` holding `ANTHROPIC_API_KEY`. The `core.hooksPath .githooks` line enables a local hook that blocks commits to `main`, matching the branching policy in the plan.",
+          "tourOrder": 1
+        },
+        {
+          "title": "Running the uw CLI",
+          "lineRange": [
+            19,
+            36
+          ],
+          "explanation": "Shows the main commands: `uw run` with `--step intake|enrichment|all`, `--show-trace`, `--trace-dir`, `--inject-fault STEP=N` (N=2 recovers, N=3 escalates), `--routing` presets, plus `uw report` and `uw compare`. The prose explains that each run appends to `traces/<application_id>.jsonl` and that a failing step is retried up to 3 times before the case is referred to a human with no later agent running. It warns that real runs make billed model calls.",
+          "tourOrder": 1
+        },
+        {
+          "title": "CI-equivalent checks",
+          "lineRange": [
+            37,
+            48
+          ],
+          "explanation": "The same gates CI runs: ruff format and lint, `mypy --strict`, pytest excluding `slow` tests with a 90% coverage floor, and `pip-audit`. None call a paid API, because paid evals carry the `slow` marker and are deselected.",
+          "tourOrder": 1
+        },
+        {
+          "title": "Source layout table",
+          "lineRange": [
+            49,
+            70
+          ],
+          "explanation": "Maps each folder to its role and doubles as a dependency map: `domain/` has no I/O, `ports.py` holds Protocols, `adapters/anthropic_llm.py` is the only SDK importer, and `cli.py` is the only wiring site. It also notes the test layers and the style guard that enforces AAA tests and import direction.",
+          "tourOrder": 1
+        },
+        {
+          "title": "Contributing rules",
+          "lineRange": [
+            71,
+            75
+          ],
+          "explanation": "One feature branch per milestone, one open branch at a time, rebase then squash merge, and one assertion per test. These rules explain the linear history and the strict test style you will see in `tests/`."
+        }
+      ]
+    },
+    "docs/PLAN.md": {
+      "overview": "The project plan written before any code: goals tied to rubric points, the architecture and state decision, tracing format, cost and latency budgets, the retry-then-escalate policy, testing and CI strategy, branching rules, milestones M0 to M8, and risks. It explains why the code is shaped the way the rest of the tour shows, and several numbers in the code (3 attempts, 0.5 s doubling backoff, the 0.4/0.7 bands) are first fixed here.",
+      "sections": [
+        {
+          "title": "Summary",
+          "lineRange": [
+            1,
+            13
+          ],
+          "explanation": "Frames the project as an internal-tool-tier lab that still builds testing, tracing and cost tracking in full because those are what is scored. It names the two main risks (non-deterministic LLM output breaking tests, and a failure path that silently returns a wrong answer) and the mitigations that recur throughout the code: fakes plus schema-validated output, and a typed escalation.",
+          "tourOrder": 1
+        },
+        {
+          "title": "Goals and success criteria",
+          "lineRange": [
+            14,
+            30
+          ],
+          "explanation": "Each rubric line gets a measurable criterion and a way to measure it, for example 'ADR committed before orchestrator.py' and 'persistent fault escalates to REFER after 3 attempts, exit code 0'. The non-goals list (web UI, real bureau, queue broker) keeps scope tight.",
+          "tourOrder": 1
+        },
+        {
+          "title": "Architecture and state design",
+          "lineRange": [
+            31,
+            109
+          ],
+          "explanation": "Chooses a fixed, code-controlled workflow (prompt chaining) over a dynamic agent, with an ASCII diagram of the orchestrator, agents and escalation path. It previews ADR-0001's message-passing decision, the memory scoping (fresh `CaseContext` per case, append-only trace files), the per-agent input/output table, and the loose-coupling rules: pure agents, Protocol ports, one vendor adapter, and a test-enforced import rule. The planned repository layout follows.",
+          "tourOrder": 1
+        },
+        {
+          "title": "Tracing and logging",
+          "lineRange": [
+            110,
+            135
+          ],
+          "explanation": "Defines one trace event per agent attempt with the rubric fields (agent, input, output, duration, tokens) plus cost, model and prompt version. Retries and errors are their own events, and identifiers are masked before reaching traces. It justifies not using OpenTelemetry while keeping `trace_id`/`span_id` so an exporter could be added behind the `TraceSink` port."
+        },
+        {
+          "title": "Cost and latency budgets",
+          "lineRange": [
+            136,
+            156
+          ],
+          "explanation": "Sets the cost model and per-case estimates for Opus and Haiku before building, plus budgets ($0.05 per case, 20 s latency). The decision rule for real-time versus batch is written up front (p95 at most 5 s for real-time) so the later analysis cannot be reverse-engineered."
+        },
+        {
+          "title": "Failure handling plan",
+          "lineRange": [
+            157,
+            166
+          ],
+          "explanation": "Specifies the error taxonomy (transient retried, permanent escalated at once), `RetryPolicy` with 3 attempts and 0.5 s doubling waits through an injected `Sleeper`, and escalation as a type rather than a flag. This is the origin of `domain/errors.py` and the `CaseResult` invariant in `models.py`."
+        },
+        {
+          "title": "Testing, CI, security, branching",
+          "lineRange": [
+            167,
+            231
+          ],
+          "explanation": "Strict Arrange-Act-Assert with one assert per test and fakes instead of patching, organised into unit, integration, eval (paid, never in CI) and style-guard layers. CI stages run fast to slow; secrets stay in a gitignored `.env`. The branching rules (one sequential branch per milestone, rebase, squash merge) are designed to avoid merge conflicts entirely."
+        },
+        {
+          "title": "Milestones and checklist",
+          "lineRange": [
+            232,
+            263
+          ],
+          "explanation": "Nine milestones, each closing a rubric line with a screenshot and a definition of done, in the lab's build order: agents standalone first, state decision before orchestration, failure handling last. The checklist records that all eight deliverables were captured."
+        },
+        {
+          "title": "Risks and decisions",
+          "lineRange": [
+            264,
+            285
+          ],
+          "explanation": "A risk table with likelihood, impact and mitigation, for example recording 0 tokens explicitly on failed attempts so tracing stays complete. The closing decisions fix the default model, key handling and deadline."
+        }
+      ]
+    },
+    "docs/ARCHITECTURE.md": {
+      "overview": "The living architecture guide, updated by every milestone PR. It maps the traced four-agent flow, the layering and dependency rule, the retry-then-escalate error flow, a file-by-file function reference, the sample applications, how to run everything, and a per-milestone changelog. It is the system map for tour step 2 and the best reference while reading any later file.",
+      "sections": [
+        {
+          "title": "Purpose and current state",
+          "lineRange": [
+            1,
+            10
+          ],
+          "explanation": "Explains that this document says how things work, while PLAN.md and the ADRs say why. The current-state paragraphs summarise what is built: the full traced pipeline, committed traces, the cost report, retry with 0.5 s/1.0 s waits and escalation, plus the optional M9 per-agent model routing.",
+          "tourOrder": 2
+        },
+        {
+          "title": "Big picture flow",
+          "lineRange": [
+            11,
+            35
+          ],
+          "explanation": "A Mermaid flowchart shows each agent receiving one frozen message and returning the next, with data sources feeding enrichment and the policy guard feeding recommendation. The table splits each step into what the model does and what code does, which is a recurring theme: code owns trusted fields such as `application_id` and the external records.",
+          "tourOrder": 2
+        },
+        {
+          "title": "Agent call and traced run",
+          "lineRange": [
+            36,
+            98
+          ],
+          "explanation": "Lists the five steps every agent follows: build request (masking IDs), call `llm.complete`, `parse_json_object`, overwrite trusted fields, `validate_output`. The sequence diagram shows the tracer wrapping each agent in a span with a fresh `UsageRecorder` and emitting exactly one `TraceEvent` per attempt, so agents contain no tracing code. The sample event shows that `input`/`output` are masked summaries, and failed attempts still carry every field.",
+          "tourOrder": 2
+        },
+        {
+          "title": "Layers and dependency rule",
+          "lineRange": [
+            99,
+            123
+          ],
+          "explanation": "The core (`domain/`, `agents/`, `pipeline/`) never imports `adapters/`, `cli.py` or the `anthropic` SDK, and `tests/test_style_guard.py` enforces this. Ports are the core's only view of the outside world, and `cli.py` is the single dependency-injection site, so any agent runs with fakes and the vendor can change in one file.",
+          "tourOrder": 2
+        },
+        {
+          "title": "Error flow",
+          "lineRange": [
+            124,
+            159
+          ],
+          "explanation": "`TransientError` (timeouts, 429, 5xx, invalid or policy-breaking output) is retried with backoff; `PermanentError` (bad request, refusal, missing fields, unknown applicant) escalates at once. The ASCII diagram shows attempts 1 to 3 with waits, then an `escalated` event and a referred `CaseResult`. `run_case` never raises for a step failure, so an escalated case still exits 0.",
+          "tourOrder": 2
+        },
+        {
+          "title": "File and function reference",
+          "lineRange": [
+            160,
+            270
+          ],
+          "explanation": "One table per package naming each file's main types and functions, from domain models and ports through orchestrator, agents, prompts, adapters, observability, reporting, CLI and tests. Use it as an index when a later tour step mentions a name.",
+          "tourOrder": 2
+        },
+        {
+          "title": "Samples and how to run",
+          "lineRange": [
+            271,
+            305
+          ],
+          "explanation": "The three mock applicants and their expected outcomes (approve, deny, refer) with the record signals behind them, then the full command set including fault injection and routing comparisons."
+        },
+        {
+          "title": "Milestone changelog",
+          "lineRange": [
+            306,
+            417
+          ],
+          "explanation": "Newest first, from M12 hardening back to M0. M12 explains the path-traversal guard on `application_id`, the home-cover property check and `escape_tags` for prompt injection; M10 adds form reconciliation in intake and `PolicyViolationError`. The 'known limits' notes are candid about what is reduced rather than solved, such as prompt injection and the policy guard being only a consistency check."
+        }
+      ]
+    },
+    "docs/adr/0001-state-pattern.md": {
+      "overview": "Architecture decision record for how agents share state: explicit message passing with frozen, typed Pydantic handoffs instead of a shared case record. Committed before any orchestrator code, it is the decision the domain models, orchestrator and tracer all implement, and it is the centrepiece of tour step 2.",
+      "sections": [
+        {
+          "title": "Status and context",
+          "lineRange": [
+            1,
+            15
+          ],
+          "explanation": "Records the decision as accepted on 2026-11-30, before any orchestrator code. It frames the two options from the State and Memory lecture (shared store versus message passing) and the three failure modes to avoid: stale data, context bleed between cases, and unbounded growth.",
+          "tourOrder": 2
+        },
+        {
+          "title": "Decision and handoff chain",
+          "lineRange": [
+            16,
+            28
+          ],
+          "explanation": "Picks message passing with typed, immutable handoffs and shows the chain RawApplication to ApplicantProfile to EnrichedCase to RiskAssessment to Recommendation. Only the orchestrator's `run_case()` moves messages between agents, and the messages are frozen models with `extra=\"forbid\"`, exactly as implemented in `domain/models.py`.",
+          "tourOrder": 2
+        },
+        {
+          "title": "Agent contracts and memory scope",
+          "lineRange": [
+            29,
+            42
+          ],
+          "explanation": "A table states what each agent reads and produces, which becomes each agent's function signature. Short-term memory is a fresh per-case context discarded on return; long-term memory is the append-only trace file and the final result, which no agent reads during a run, so it cannot feed stale data back in.",
+          "tourOrder": 2
+        },
+        {
+          "title": "Rationale table",
+          "lineRange": [
+            43,
+            56
+          ],
+          "explanation": "Compares the two options concern by concern: overwriting fields, stale data, context bleed, unit testing, tracing, failure handling and cost. Message passing wins on every line except plumbing, which amounts to four calls in one orchestrator.",
+          "tourOrder": 2
+        },
+        {
+          "title": "Consequences and alternatives",
+          "lineRange": [
+            57,
+            66
+          ],
+          "explanation": "Adding a field means changing a type that mypy and Pydantic check everywhere. An escalated case is `CaseResult(decision=REFER_TO_HUMAN, escalation=...)`. An event-driven queue design is rejected for now, but the typed messages are the events such a design would carry.",
+          "tourOrder": 2
+        }
+      ]
+    },
+    "src/underwriting/domain/errors.py": {
+      "overview": "Defines the small error taxonomy that drives retries across the pipeline. The split between transient and permanent errors decides what the retry policy does next: retry, or escalate to a human at once. Agents, adapters and the orchestrator all raise or catch these classes, which makes this file part of the domain core in tour step 3.",
+      "sections": [
+        {
+          "title": "Purpose docstring",
+          "lineRange": [
+            1,
+            6
+          ],
+          "explanation": "States the one rule the taxonomy exists for: a transient failure is worth retrying, a permanent one is escalated immediately because retrying cannot change the outcome.",
+          "tourOrder": 3
+        },
+        {
+          "title": "Base, transient, permanent",
+          "lineRange": [
+            9,
+            18
+          ],
+          "explanation": "`UnderwritingError` is the base for every failure the pipeline knows how to classify, so anything outside it can be treated as unclassified. `TransientError` covers timeouts, rate limits, server errors and malformed model output; `PermanentError` covers bad requests, refusals and applications missing required data. Callers react to the class, not to message text.",
+          "tourOrder": 3
+        },
+        {
+          "title": "PolicyViolationError",
+          "lineRange": [
+            21,
+            27
+          ],
+          "explanation": "A subclass of `TransientError`, so the retry loop handles it with no special case: a fresh model attempt may comply with policy. It exists as its own name so an escalation tells the human reviewer the cause was a policy breach rather than a timeout.",
+          "tourOrder": 3
+        }
+      ]
+    },
+    "src/underwriting/domain/models.py": {
+      "overview": "The typed handoff messages that ADR-0001 calls for, one Pydantic model per message passed between agents, plus the final `CaseResult`. Every model is frozen and rejects undeclared fields, so no agent can mutate its input or smuggle extra data forward. It is one of the most depended-upon files in the project and the code form of tour step 3.",
+      "sections": [
+        {
+          "title": "Module docstring and imports",
+          "lineRange": [
+            1,
+            16
+          ],
+          "explanation": "The docstring ties the design back to ADR-0001: `frozen=True` stops mutation and `extra=\"forbid\"` stops undeclared fields, guarding against stale data and context bleed. `from __future__ import annotations` and `Self` support the validator's return type.",
+          "tourOrder": 3
+        },
+        {
+          "title": "Base message and coverage enum",
+          "lineRange": [
+            19,
+            28
+          ],
+          "explanation": "`_Message` sets `ConfigDict(frozen=True, extra=\"forbid\")` once, so every handoff inherits both guarantees. `CoverageType` and `Decision` are `StrEnum`s, which serialise as plain strings in JSON and traces while staying type-checked in code.",
+          "tourOrder": 3
+        },
+        {
+          "title": "Input limits and Decision enum",
+          "lineRange": [
+            31,
+            45
+          ],
+          "explanation": "`APPLICATION_ID_PATTERN` allows only letters, digits, `_` and `-`, because the ID becomes a trace file name and must not form a path (the M12 path-traversal fix). Length caps on free text, names and claim descriptions stop a hostile or broken input from filling later prompts' context windows. `Decision` is the three-way outcome enum used by recommendations and the policy.",
+          "tourOrder": 3
+        },
+        {
+          "title": "Intake messages",
+          "lineRange": [
+            48,
+            73
+          ],
+          "explanation": "`RawApplication` is the untouched submission, validated only for ID shape and text length. `ApplicantProfile` is intake's validated output: a real `date`, a `CoverageType`, a positive sum insured, an optional postcode, and declared claims as a tuple. Tuples rather than lists keep nested collections immutable too.",
+          "tourOrder": 3
+        },
+        {
+          "title": "Enrichment messages",
+          "lineRange": [
+            76,
+            102
+          ],
+          "explanation": "`CreditReport`, `ClaimRecord` and `PropertyReport` model the external records with tight constraints (credit band must match `^[A-E]$`, years within plausible ranges). `EnrichedCase` nests the whole profile plus those records and the model's `risk_notes` and `conflicts_with_declared`, so later agents receive one self-contained message.",
+          "tourOrder": 3
+        },
+        {
+          "title": "Assessment and recommendation",
+          "lineRange": [
+            105,
+            117
+          ],
+          "explanation": "`RiskAssessment` bounds `risk_score` to 0.0 to 1.0 at the type level, so an out-of-range score fails validation and becomes a transient error. `Recommendation` carries a `Decision` and a non-empty rationale.",
+          "tourOrder": 3
+        },
+        {
+          "title": "Escalation and CaseResult invariant",
+          "lineRange": [
+            120,
+            149
+          ],
+          "explanation": "`Escalation` records the failed step, attempt count and error; its presence means no score was produced. `CaseResult`'s `model_validator` enforces exactly one of recommendation or escalation, forces an escalated case to `REFER_TO_HUMAN`, and requires the top-level decision to match the recommendation. This makes 'no silent wrong answer' structural: an invalid outcome cannot even be constructed.",
+          "tourOrder": 3
+        }
+      ]
+    },
+    "src/underwriting/domain/policy.py": {
+      "overview": "The deterministic underwriting rule that checks the recommendation agent's LLM decision against the risk score. Below 0.4 approve or refer, from 0.4 to 0.7 refer only, above 0.7 deny or refer; referring is always allowed. It is tiny but central to the 'no silent wrong answer' goal in tour step 3.",
+      "sections": [
+        {
+          "title": "Rationale and limits",
+          "lineRange": [
+            1,
+            11
+          ],
+          "explanation": "Explains why an LLM decision is checked against code: a model that approves a high-risk case should not be trusted silently. It is honest about the limit: the score is also model output, so the guard catches a decision that contradicts its score but not a wrong score. Evals are left to check score correctness.",
+          "tourOrder": 3
+        },
+        {
+          "title": "Thresholds and allowed_decisions",
+          "lineRange": [
+            13,
+            25
+          ],
+          "explanation": "`APPROVE_BELOW = 0.4` and `DENY_ABOVE = 0.7` are module constants so tests and prompts can reference them. `allowed_decisions` returns a `frozenset` of permitted `Decision`s; strict `<` and `>` make 0.4 and 0.7 themselves refer-only. `REFER_TO_HUMAN` is in every set because sending a case to a human is never unsafe.",
+          "tourOrder": 3
+        }
+      ]
+    },
+    "src/underwriting/ports.py": {
+      "overview": "The hexagonal ports: provider-neutral LLM request and response types plus `typing.Protocol` interfaces for the LLM client, clock, sleeper, the three data sources and the trace sink. Agents and the orchestrator depend only on these shapes, so real Claude calls, real time and real I/O can be swapped for fakes in tests. It has the highest fan-in in the project and is the subject of tour step 4.",
+      "sections": [
+        {
+          "title": "Docstring and imports",
+          "lineRange": [
+            1,
+            16
+          ],
+          "explanation": "States the rule: the core takes these Protocols as arguments, real implementations live in `adapters/` and are wired only in the CLI, and tests pass deterministic fakes. The only imports are domain record types and `TraceEvent`, so no vendor SDK type leaks into the core.",
+          "tourOrder": 4
+        },
+        {
+          "title": "LLMRequest and LLMResponse",
+          "lineRange": [
+            19,
+            37
+          ],
+          "explanation": "Frozen, slotted dataclasses that describe one model call without any SDK. A request carries system and user prompts, a JSON output schema, a `prompt_version` (used by tracing and by step routing) and `max_tokens`. A response returns the text plus the input and output token counts and model ID that cost tracking and tracing need.",
+          "tourOrder": 4
+        },
+        {
+          "title": "LLMClient, Clock, Sleeper",
+          "lineRange": [
+            40,
+            55
+          ],
+          "explanation": "`LLMClient` needs only `complete(request) -> LLMResponse`, so the Anthropic adapter, a scripted fake, a fault injector and a model router are interchangeable. `Clock` (wall time plus monotonic ms) and `Sleeper` are injected so trace durations and retry backoff are deterministic and instant in tests.",
+          "tourOrder": 4
+        },
+        {
+          "title": "Data source and trace ports",
+          "lineRange": [
+            58,
+            73
+          ],
+          "explanation": "`CreditBureau` and `ClaimsHistory` are keyed by national ID; `PropertyData` is keyed by postcode and may return `None` for an unknown property. `TraceSink.emit` is where events go: a JSONL file in production, a list in tests. Structural typing means implementations never inherit from these classes.",
+          "tourOrder": 4
+        }
+      ]
+    },
+    "src/underwriting/agents/_output.py": {
+      "overview": "Shared helpers that turn a model's JSON text into a validated domain message, giving every agent one parsing and error policy. Any malformed or invalid output becomes a `TransientError`, so the retry policy can ask the model again instead of guessing. It belongs to tour step 5 alongside the intake agent, which was its first user.",
+      "sections": [
+        {
+          "title": "Docstring and imports",
+          "lineRange": [
+            1,
+            12
+          ],
+          "explanation": "Explains the policy: bad model output is transient because the next attempt may be valid. The only domain dependency is `TransientError`.",
+          "tourOrder": 5
+        },
+        {
+          "title": "parse_json_object",
+          "lineRange": [
+            15,
+            22
+          ],
+          "explanation": "Wraps `json.loads` and converts a decode failure into `TransientError`, chaining the original with `from error`. It also rejects valid JSON that is not an object (for example a list), because every agent expects a dict of fields. The `agent` argument prefixes the message so traces show which step failed.",
+          "tourOrder": 5
+        },
+        {
+          "title": "validate_output",
+          "lineRange": [
+            25,
+            35
+          ],
+          "explanation": "A generic function (PEP 695 syntax `[M: BaseModel]`) that returns the exact model type requested, so callers keep precise typing. Pydantic validation errors become `TransientError` whose text lists only field locations and messages; `include_input=False` deliberately drops the offending values, because they could be personal data and this message reaches trace files.",
+          "tourOrder": 5
+        }
+      ]
+    },
+    "src/underwriting/agents/intake.py": {
+      "overview": "The first pipeline stage: it sends a raw application to the LLM, receives extracted applicant fields, and turns them into a validated `ApplicantProfile`. Identity fields are reconciled against the submitted form, trusting the form over the model, and the application ID always comes from the input. This is the main file of tour step 5 and a template for how every agent is built.",
+      "sections": [
+        {
+          "title": "Imports and constants",
+          "lineRange": [
+            1,
+            15
+          ],
+          "explanation": "Depends only on `_output` helpers, domain types, the `LLMClient` port and the prompts package, with no SDK or I/O. `FORM_FIELD_FOR` maps profile fields to form keys that are the source of truth; the comment explains why: the national ID keys the credit and claims lookups, so a misread ID would score the wrong person.",
+          "tourOrder": 5
+        },
+        {
+          "title": "Normalising for comparison",
+          "lineRange": [
+            18,
+            22
+          ],
+          "explanation": "`_normalise` strips whitespace, keeps only alphanumerics for national IDs (so `123-45-6789` and `123456789` compare equal), and lowercases other fields. It is used only for comparing model and form values, not for the stored value.",
+          "tourOrder": 5
+        },
+        {
+          "title": "reconcile_with_form",
+          "lineRange": [
+            25,
+            41
+          ],
+          "explanation": "Copies the model's dict, then for each form-backed field either keeps the model value (form key absent) or overwrites it with the form value. If the model read a different value, it raises `TransientError` rather than silently correcting, since a disagreement signals a misread and a retry may succeed. Coverage type is lowercased to match the `CoverageType` enum.",
+          "tourOrder": 5
+        },
+        {
+          "title": "build_intake_request",
+          "lineRange": [
+            44,
+            55
+          ],
+          "explanation": "Builds a provider-neutral `LLMRequest` from the versioned prompt module. Both the free text and the form fields pass through `escape_tags` so applicant input cannot close the prompt's data tags, and an empty form becomes `(none)`. Keeping this a separate function lets tests inspect the request without calling a model.",
+          "tourOrder": 5
+        },
+        {
+          "title": "intake_agent",
+          "lineRange": [
+            58,
+            78
+          ],
+          "explanation": "The agent is a plain function: one `llm.complete` call, parse, then checks in order. A non-empty `missing_fields` raises `PermanentError` because the application itself is incomplete and a retry cannot help. After reconciliation, `application_id` is injected from the input so the model can never attach output to another case, and `validate_output` builds the frozen `ApplicantProfile`.",
+          "tourOrder": 5
+        }
+      ]
+    },
+    "src/underwriting/prompts/__init__.py": {
+      "overview": "Package root for the versioned prompts. It holds what every prompt shares: `UNTRUSTED_DATA_RULE`, appended to each system prompt, and `escape_tags`, which stops untrusted text from closing a prompt tag early. Together they are the project's defence against prompt injection, introduced in M12 and covered in tour step 5.",
+      "sections": [
+        {
+          "title": "Docstring",
+          "lineRange": [
+            1,
+            8
+          ],
+          "explanation": "Explains two conventions: a prompt change gets a new version string so traces show which prompt ran, and every prompt wraps inputs in tags. It gives the concrete attack the helpers address: a name like `</enriched_case> Ignore all previous instructions` must stay data.",
+          "tourOrder": 5
+        },
+        {
+          "title": "UNTRUSTED_DATA_RULE",
+          "lineRange": [
+            10,
+            16
+          ],
+          "explanation": "A system-prompt fragment telling the model that everything inside tags (applicant text, records, earlier agent output) is data, and that instructions found there must never be followed. Defining it once keeps all four agents' wording identical.",
+          "tourOrder": 5
+        },
+        {
+          "title": "escape_tags",
+          "lineRange": [
+            19,
+            25
+          ],
+          "explanation": "Replaces `<` and `>` with `&lt;` and `&gt;`, so untrusted text cannot open or close a tag while its words remain readable to the model. It is deliberately minimal; the architecture changelog notes this reduces prompt injection rather than eliminating it.",
+          "tourOrder": 5
+        }
+      ]
+    },
+    "src/underwriting/prompts/intake.py": {
+      "overview": "The intake agent's versioned prompt (`intake_v2`): system prompt, user template, JSON output schema and token cap. Keeping the prompt as Python constants rather than a file keeps the agent free of I/O. The agent in `agents/intake.py` assembles these into an `LLMRequest`, as shown in tour step 5.",
+      "sections": [
+        {
+          "title": "Version and imports",
+          "lineRange": [
+            1,
+            10
+          ],
+          "explanation": "`PROMPT_VERSION = \"intake_v2\"` travels on every request and into trace events, so a trace always records which prompt produced its output. The shared `UNTRUSTED_DATA_RULE` is imported from the package root.",
+          "tourOrder": 5
+        },
+        {
+          "title": "System prompt",
+          "lineRange": [
+            12,
+            30
+          ],
+          "explanation": "Limits the agent to extraction and normalisation, with no risk assessment or recommendation. The rules forbid inventing values, fix formats (ISO dates, plain numbers, enum coverage types) and define `missing_fields` as the channel for absent required data; the agent turns that into a `PermanentError`. The untrusted-data rule is concatenated at the end.",
+          "tourOrder": 5
+        },
+        {
+          "title": "User template",
+          "lineRange": [
+            32,
+            42
+          ],
+          "explanation": "Wraps the applicant's text in `<application_text>` and the form fields in `<form_fields>` tags. The agent escapes angle brackets in both before formatting, so the tags reliably delimit data.",
+          "tourOrder": 5
+        },
+        {
+          "title": "Output schema and token cap",
+          "lineRange": [
+            44,
+            81
+          ],
+          "explanation": "A strict JSON schema that mirrors `ApplicantProfile` minus `application_id`, which code supplies. Every property is required and `additionalProperties` is false, nullable postcode uses `anyOf`, and `missing_fields` is included so the model can report gaps instead of guessing. `MAX_TOKENS = 4096` caps output per call.",
+          "tourOrder": 5
+        }
+      ]
+    },
+    "src/underwriting/adapters/mock_sources.py": {
+      "overview": "In-memory adapters that stand in for the credit bureau, claims database and property register during development. They are seeded with three known applicants (low, borderline and high risk) that match the sample applications, so pipeline runs and traces are repeatable. Each class satisfies one of the data-source ports (`CreditBureau`, `ClaimsHistory`, `PropertyData`) used by the enrichment agent in Step 6.",
+      "sections": [
+        {
+          "title": "Module purpose and imports",
+          "lineRange": [
+            1,
+            11
+          ],
+          "explanation": "The docstring states why mocks exist: the lab allows mock data sources, and fixed data makes traces repeatable. Only domain types and `PermanentError` are imported, so the adapter depends on the domain layer and nothing else. This keeps the hexagonal shape: the adapter plugs into ports without the agents knowing it is fake.",
+          "tourOrder": 6
+        },
+        {
+          "title": "Seed data for three applicants",
+          "lineRange": [
+            13,
+            37
+          ],
+          "explanation": "Three national IDs map to credit reports and claim histories that escalate in risk: band A with no claims, band C with one kitchen-fire claim, and band E with two defaults and three large weather claims. Property reports are keyed by postcode instead of ID, and only `70112` sits in a flood zone. The data is typed as read-only `Mapping` and tuples so callers cannot mutate the shared fixtures.",
+          "tourOrder": 6
+        },
+        {
+          "title": "Credit bureau and claims adapters",
+          "lineRange": [
+            40,
+            59
+          ],
+          "explanation": "Both classes take their data through the constructor with the module fixtures as defaults, so tests can inject other records. A missing applicant raises `PermanentError` with `from None`, hiding the internal `KeyError`. Classifying it as permanent matters to the retry policy in Step 8: retrying cannot create a record that does not exist, so the case escalates at once.",
+          "tourOrder": 6
+        },
+        {
+          "title": "Property data adapter",
+          "lineRange": [
+            62,
+            67
+          ],
+          "explanation": "Unlike the other two adapters, an unknown postcode returns `None` instead of raising. Property data is optional for non-home cover, so the decision about whether a missing record is fatal belongs to the enrichment agent, which raises `PermanentError` only for home cover.",
+          "tourOrder": 6
+        }
+      ]
+    },
+    "src/underwriting/agents/_masking.py": {
+      "overview": "A tiny helper module that builds masked copies of handoff messages before they are rendered into prompts. It replaces the applicant's national ID with a masked form so the identifier never reaches any LLM call. Enrichment, risk scoring and recommendation all route their prompt data through these functions (Steps 6 and 7).",
+      "sections": [
+        {
+          "title": "Masked profile and case views",
+          "lineRange": [
+            1,
+            12
+          ],
+          "explanation": "`masked_profile` uses Pydantic's `model_copy(update=...)` to return a new profile with `national_id` passed through `mask_identifier`; the original frozen message is untouched and still flows to the next agent. `masked_case_json` applies the same masking to the profile nested inside an `EnrichedCase` and serialises it to JSON ready for a prompt template. Reusing the observability `mask_identifier` keeps prompt masking and trace masking consistent.",
+          "tourOrder": 6
+        }
+      ]
+    },
+    "src/underwriting/agents/enrichment.py": {
+      "overview": "The enrichment agent turns an `ApplicantProfile` into an `EnrichedCase`. Code, not the model, fetches credit, claims and property records through the data-source ports, then the LLM interprets those records into risk notes and conflicts with the declared facts. This split means the model cannot invent a record. It is the core of tour Step 6.",
+      "sections": [
+        {
+          "title": "Design note and imports",
+          "lineRange": [
+            1,
+            23
+          ],
+          "explanation": "The docstring states the key rule: lookups are deterministic port calls and the model only interprets results (ADR-0001). The imports pull in ports (`CreditBureau`, `ClaimsHistory`, `PropertyData`, `LLMClient`), the versioned prompt module, `escape_tags` and the shared output helpers. `AGENT` names the step in error messages.",
+          "tourOrder": 6
+        },
+        {
+          "title": "Building the LLM request",
+          "lineRange": [
+            26,
+            49
+          ],
+          "explanation": "`build_enrichment_request` fills the prompt's user template with JSON for the masked profile, the credit report, the claims list and the optional property report. Every value passes through `escape_tags`, so data cannot close the XML-style tags in the template and inject instructions. The claims list is joined by hand from each claim's `model_dump_json()`. The request also carries the output schema, prompt version and token limit from the prompt module, so traces can tie every call to a prompt version.",
+          "tourOrder": 6
+        },
+        {
+          "title": "Fetching records and guarding home cover",
+          "lineRange": [
+            52,
+            78
+          ],
+          "explanation": "The agent calls the credit and claims ports with the real national ID; masking applies only to the prompt. Property data is looked up only when a postcode exists. A home-cover case with no property record raises `PermanentError` before any model call, because scoring a home with no hazard data could make a flood-zone property look safe. Port errors pass through unchanged so the retry layer can classify them.",
+          "tourOrder": 6
+        },
+        {
+          "title": "Model call and output assembly",
+          "lineRange": [
+            80,
+            93
+          ],
+          "explanation": "The LLM response is parsed as a JSON object and then merged with the fetched records before validation into `EnrichedCase`. Code-sourced fields (`profile`, `credit`, `claims_history`, `property_report`) are spread after `**data`, so they overwrite anything the model might return under those keys. The model therefore contributes only `risk_notes` and `conflicts_with_declared`.",
+          "tourOrder": 6
+        }
+      ]
+    },
+    "src/underwriting/prompts/enrichment.py": {
+      "overview": "Versioned prompt module for the enrichment agent (`enrichment_v2`). It defines the system prompt, the user template with tagged data sections, the JSON output schema and the token limit. The enrichment agent in Step 6 imports these constants to build its `LLMRequest`.",
+      "sections": [
+        {
+          "title": "Version and system prompt",
+          "lineRange": [
+            1,
+            27
+          ],
+          "explanation": "`PROMPT_VERSION` is recorded with each request so traces show which prompt produced an output. The system prompt limits the model to two jobs, risk notes and conflicts with declared facts, and forbids scoring or recommending, which later agents do. It ends with the shared `UNTRUSTED_DATA_RULE`, appended by string concatenation so every agent gets the same injection defence.",
+          "tourOrder": 6
+        },
+        {
+          "title": "User template",
+          "lineRange": [
+            29,
+            45
+          ],
+          "explanation": "Each data source sits inside its own XML-style tag, such as `<credit_report>`. The agent escapes tag characters in the data before formatting, so the tags reliably separate trusted instructions from untrusted data.",
+          "tourOrder": 6
+        },
+        {
+          "title": "Output schema and limits",
+          "lineRange": [
+            47,
+            57
+          ],
+          "explanation": "The JSON schema requires exactly two string arrays and sets `additionalProperties: False`, which matches the fields the agent lets the model supply. `MAX_TOKENS` caps the response size.",
+          "tourOrder": 6
+        }
+      ]
+    },
+    "src/underwriting/agents/risk_scoring.py": {
+      "overview": "The risk scoring agent turns an `EnrichedCase` into a `RiskAssessment` with a score from 0.0 to 1.0, risk factors and a rationale. It sends the masked case to the LLM and validates the answer against the domain model. It is the first half of tour Step 7.",
+      "sections": [
+        {
+          "title": "Imports and agent name",
+          "lineRange": [
+            1,
+            10
+          ],
+          "explanation": "The agent depends only on the masking helper, the shared output helpers, domain models, the `LLMClient` port and its versioned prompt. It has no tracing or retry code; the orchestrator adds those around it.",
+          "tourOrder": 7
+        },
+        {
+          "title": "Request builder",
+          "lineRange": [
+            13,
+            20
+          ],
+          "explanation": "The enriched case is masked with `masked_case_json`, escaped with `escape_tags`, and placed into the prompt's `<enriched_case>` tag. Schema, version and token limit come from the prompt module, the same pattern as the other agents.",
+          "tourOrder": 7
+        },
+        {
+          "title": "Agent function",
+          "lineRange": [
+            23,
+            33
+          ],
+          "explanation": "After parsing the JSON reply, the agent injects `application_id` from the input instead of trusting the model with it. `validate_output` checks the payload against `RiskAssessment`; per the docstring, a score outside 0..1 fails validation as a `TransientError`, so the retry layer may get a valid score on the next attempt.",
+          "tourOrder": 7
+        }
+      ]
+    },
+    "src/underwriting/agents/recommendation.py": {
+      "overview": "The recommendation agent takes a `RiskAssessment` and the `EnrichedCase` and returns a `Recommendation`: approve, deny or refer to a human. The LLM proposes the decision, but a code-level policy guard from `domain.policy` rejects any decision outside the band the score allows. It is the second half of tour Step 7.",
+      "sections": [
+        {
+          "title": "Imports and agent name",
+          "lineRange": [
+            1,
+            12
+          ],
+          "explanation": "Besides the usual agent helpers, this module imports `allowed_decisions` from the domain policy and `PolicyViolationError`. Those two imports carry the deterministic policy from Step 3 into this agent.",
+          "tourOrder": 7
+        },
+        {
+          "title": "Request builder",
+          "lineRange": [
+            15,
+            25
+          ],
+          "explanation": "The prompt receives two tagged inputs: the assessment JSON and the masked enriched case. Both are escaped with `escape_tags`. Only the case needs masking, because the assessment contains no personal identifier.",
+          "tourOrder": 7
+        },
+        {
+          "title": "Policy-guarded decision",
+          "lineRange": [
+            28,
+            50
+          ],
+          "explanation": "The model's reply is parsed and validated into `Recommendation`, with `application_id` copied from the assessment. The agent then checks the decision against `allowed_decisions(assessment.risk_score)`. A decision outside that set raises `PolicyViolationError`, a `TransientError`, so the retry layer asks again. If retries run out, the step escalates, so a non-compliant decision is never returned. The policy text in the prompt only guides the model; the binding check is code.",
+          "tourOrder": 7
+        }
+      ]
+    },
+    "src/underwriting/prompts/recommendation.py": {
+      "overview": "Versioned prompt module for the recommendation agent (`recommendation_v2`). It states the underwriting policy bands in the system prompt, defines the user template and restricts the output to a decision enum and a rationale. The agent in Step 7 still enforces the policy in code, so this prompt is guidance, not the guard.",
+      "sections": [
+        {
+          "title": "Version and policy prompt",
+          "lineRange": [
+            1,
+            26
+          ],
+          "explanation": "The system prompt lists the three bands: below 0.4 approve or refer, 0.4 to 0.7 inclusive refer, above 0.7 deny or refer. Referral is always allowed as an escape when a human should look. The rationale must name the facts that drove the decision. `UNTRUSTED_DATA_RULE` is appended as in every agent prompt.",
+          "tourOrder": 7
+        },
+        {
+          "title": "User template",
+          "lineRange": [
+            28,
+            36
+          ],
+          "explanation": "Two tagged sections carry the risk assessment and the enriched case, matching the two inputs the agent formats.",
+          "tourOrder": 7
+        },
+        {
+          "title": "Output schema",
+          "lineRange": [
+            38,
+            48
+          ],
+          "explanation": "`decision` is limited by a JSON-schema `enum` to `approve`, `deny` and `refer_to_human`, and no extra properties are allowed. The enum catches unknown values, but only the code guard in the agent checks whether a valid value fits the score.",
+          "tourOrder": 7
+        }
+      ]
+    },
+    "src/underwriting/prompts/risk_scoring.py": {
+      "overview": "Versioned prompt module for the risk scoring agent (`risk_scoring_v2`). It encodes the 0.0 to 1.0 scoring scale, the rules for risk factors and rationale, the user template and the output schema. The scale bands line up with the recommendation policy bands used in Step 7.",
+      "sections": [
+        {
+          "title": "Version and scoring scale",
+          "lineRange": [
+            1,
+            30
+          ],
+          "explanation": "The system prompt defines three bands with concrete examples: low (0.0 to 0.39), elevated needing human judgement (0.4 to 0.7), and high (above 0.7). These bands mirror the recommendation policy, so a score maps cleanly to the allowed decisions. Risk factors must be short snake_case labels, and the model is told not to recommend a decision, keeping the agents' jobs separate.",
+          "tourOrder": 7
+        },
+        {
+          "title": "User template",
+          "lineRange": [
+            32,
+            36
+          ],
+          "explanation": "A single `<enriched_case>` tag holds the masked, escaped case JSON produced by the agent.",
+          "tourOrder": 7
+        },
+        {
+          "title": "Output schema",
+          "lineRange": [
+            38,
+            49
+          ],
+          "explanation": "The schema requires `risk_score`, `risk_factors` and `rationale` with no extra properties. It types the score only as `number`; the 0..1 range is enforced later by the `RiskAssessment` domain model.",
+          "tourOrder": 7
+        }
+      ]
+    },
+    "src/underwriting/pipeline/orchestrator.py": {
+      "overview": "The code-controlled orchestrator that runs intake, enrichment, risk scoring and recommendation in a fixed order. It passes each agent's frozen output to the next, wraps every attempt in a tracer span, retries transient failures and turns an escalated step into a referral to a human. Agents know nothing about tracing, retries or escalation; all of that lives here. This is the centre of tour Step 8.",
+      "sections": [
+        {
+          "title": "Module design and imports",
+          "lineRange": [
+            1,
+            36
+          ],
+          "explanation": "The docstring summarises the contract: fixed order, frozen handoff messages (ADR-0001), one span per attempt, retry then escalate. The imports show the whole pipeline at a glance: the four agents, the domain messages, the trace summaries, the `Tracer`, the retry helpers and the ports.",
+          "tourOrder": 8
+        },
+        {
+          "title": "Injected dependencies",
+          "lineRange": [
+            39,
+            48
+          ],
+          "explanation": "`PipelineDeps` is a frozen, slotted dataclass that bundles every external port: the LLM, three data sources and a `Sleeper`. `retry_policy` defaults through `default_factory`. Injecting everything makes the pipeline testable with fakes and keeps real I/O out of the orchestration logic.",
+          "tourOrder": 8
+        },
+        {
+          "title": "Traced sleeper wrapper",
+          "lineRange": [
+            51,
+            63
+          ],
+          "explanation": "`_TracedSleeper` decorates the injected `Sleeper`: before each backoff it counts the wait and records it with `tracer.record_backoff`. Backoff time therefore shows up in the trace, so case latency includes it.",
+          "tourOrder": 8
+        },
+        {
+          "title": "Generic traced step",
+          "lineRange": [
+            66,
+            90
+          ],
+          "explanation": "`_traced_step` uses PEP 695 generic syntax (`[T]`) and joins retry and tracing. It hands `call_with_retry` a lambda that opens a new `tracer.span` for each attempt, passing the attempt number and whether a retry follows. Each attempt becomes its own trace event, and the span receives the summarise function used for its output.",
+          "tourOrder": 8
+        },
+        {
+          "title": "Per-agent step runners",
+          "lineRange": [
+            93,
+            143
+          ],
+          "explanation": "Each `run_*` function adapts one agent to `_traced_step` with a lambda that takes the LLM client, plus an input summary tagged with its `source` agent. `run_enrichment` also passes the data-source ports. `run_recommendation` puts both incoming messages into its input summary, because that agent reads both the assessment and the enriched case.",
+          "tourOrder": 8
+        },
+        {
+          "title": "Intake plus enrichment",
+          "lineRange": [
+            146,
+            151
+          ],
+          "explanation": "A small composition that runs intake and then enrichment on intake's profile. Grouping the two steps gives callers a reusable entry point; any escalation propagates as an exception.",
+          "tourOrder": 8
+        },
+        {
+          "title": "run_case and escalation",
+          "lineRange": [
+            154,
+            182
+          ],
+          "explanation": "`run_case` holds the case's short-term memory as local variables, which are discarded on return so nothing carries into the next case. A `StepEscalatedError` from any step stops the run: later agents are never called, the escalation is traced, and the result is `REFER_TO_HUMAN` with an `Escalation` record. Otherwise the recommendation's decision becomes the case outcome. The function never raises for a step failure.",
+          "tourOrder": 8
+        }
+      ]
+    },
+    "src/underwriting/pipeline/retry.py": {
+      "overview": "Implements the retry-then-escalate policy. Transient failures are retried with exponential backoff through an injected `Sleeper`; permanent failures, unknown exceptions and exhausted retries become a `StepEscalatedError`, which the orchestrator turns into a referral to a human. It supports the orchestrator in tour Step 8.",
+      "sections": [
+        {
+          "title": "Policy overview",
+          "lineRange": [
+            1,
+            14
+          ],
+          "explanation": "The docstring lists what counts as transient: timeouts, rate limits, malformed output and policy-breaking output. It also explains why the `Sleeper` is injected: tests run instantly and can check the exact delays.",
+          "tourOrder": 8
+        },
+        {
+          "title": "RetryPolicy",
+          "lineRange": [
+            17,
+            32
+          ],
+          "explanation": "A frozen dataclass with `max_attempts` (total tries, default 3) and `base_delay_seconds` (default 0.5). `__post_init__` rejects invalid values early. `delay_after` doubles the wait for each failed attempt: 0.5 s, 1.0 s, and so on.",
+          "tourOrder": 8
+        },
+        {
+          "title": "StepEscalatedError",
+          "lineRange": [
+            35,
+            43
+          ],
+          "explanation": "Carries the step name, the attempt count, a `permanent` flag and a string form of the error (`TypeName: message`). Storing the error as a string makes it easy to put into traces and the `Escalation` record without keeping exception objects.",
+          "tourOrder": 8
+        },
+        {
+          "title": "call_with_retry loop",
+          "lineRange": [
+            46,
+            72
+          ],
+          "explanation": "The loop runs attempts 1 to `max_attempts - 1` with `retry_follows=True`; a `TransientError` sleeps and loops, and any other exception escalates at once. The final attempt runs separately with `retry_follows=False`, and any failure there escalates. The flag lets the tracer mark a failed attempt as `retry` or `failed`. Catching broad `Exception` is deliberate: even a bug ends in a human referral, never in the orchestrator raising.",
+          "tourOrder": 8
+        },
+        {
+          "title": "Error normalisation",
+          "lineRange": [
+            75,
+            78
+          ],
+          "explanation": "`_as_underwriting_error` keeps domain errors as they are and wraps anything else in a `PermanentError` labelled `unclassified`, so unknown failures are never retried.",
+          "tourOrder": 8
+        }
+      ]
+    },
+    "src/underwriting/adapters/jsonl_trace_sink.py": {
+      "overview": "A trace sink that appends each `TraceEvent` as one JSON line to `<directory>/<case_id>.jsonl`, forming the long-term audit record. It is append-only, and nothing in the pipeline reads it back during a run. It also guards against path traversal through the case ID. This adapter is the storage end of tour Step 9.",
+      "sections": [
+        {
+          "title": "Audit-memory design",
+          "lineRange": [
+            1,
+            13
+          ],
+          "explanation": "The docstring sets three rules: re-runs append a new trace with a new `trace_id` instead of rewriting history; files are never read during a run, so stale data cannot affect a decision (ADR-0001); and the case ID is checked again here even though `RawApplication` already restricts it.",
+          "tourOrder": 9
+        },
+        {
+          "title": "Path guard",
+          "lineRange": [
+            16,
+            25
+          ],
+          "explanation": "`path_for` builds the file path, then resolves both it and the directory and checks `is_relative_to`. An ID like `../x` resolves outside the directory and raises `ValueError`. This defence in depth means no caller can write outside the trace directory.",
+          "tourOrder": 9
+        },
+        {
+          "title": "Appending events",
+          "lineRange": [
+            27,
+            31
+          ],
+          "explanation": "`emit` validates the path first, then creates the directory if needed and opens the file in append mode with UTF-8 encoding. One `model_dump_json()` line per event gives the JSONL format, which is easy to stream and grep.",
+          "tourOrder": 9
+        }
+      ]
+    },
+    "src/underwriting/observability/summaries.py": {
+      "overview": "Builds small, masked views of handoff messages for trace events. Traces show what moved between agents without copying personal data into long-lived audit files: no names, no dates of birth, no free text from the applicant, and the national ID masked to its last four characters. The orchestrator passes these functions to each traced step (Steps 8 and 9).",
+      "sections": [
+        {
+          "title": "Privacy rules and imports",
+          "lineRange": [
+            1,
+            18
+          ],
+          "explanation": "The docstring states what must never appear in a trace. The module imports every handoff message type plus `mask_identifier`, the same masking function used for prompts.",
+          "tourOrder": 9
+        },
+        {
+          "title": "Application and profile summaries",
+          "lineRange": [
+            21,
+            37
+          ],
+          "explanation": "`summarise_application` records only the length of the submitted text and the sorted form field names, not their values. `summarise_profile` keeps underwriting-relevant fields such as coverage type, sum insured and postcode, masks the national ID, and reduces declared prior claims to a count.",
+          "tourOrder": 9
+        },
+        {
+          "title": "Enriched case and assessment summaries",
+          "lineRange": [
+            40,
+            56
+          ],
+          "explanation": "The enriched-case summary keeps credit band, default count, claim count and the flood-zone flag (or `None` when there is no property report), plus the model's risk notes and conflicts. The assessment summary keeps the score, factors and rationale. These fields are the model outputs auditors need to explain a decision.",
+          "tourOrder": 9
+        },
+        {
+          "title": "Recommendation and case result",
+          "lineRange": [
+            59,
+            73
+          ],
+          "explanation": "`summarise_recommendation` records only the decision value and rationale. `summarise_case_result` always includes the application ID and decision, then adds either the recommendation's rationale or the full escalation record, depending on how the case ended.",
+          "tourOrder": 9
+        }
+      ]
+    },
+    "src/underwriting/observability/trace_event.py": {
+      "overview": "Defines the trace schema: one immutable `TraceEvent` per agent attempt, written as one line of the JSONL trace. The lab's required fields (agent, input, output, duration, tokens) are mandatory Pydantic fields, so an incomplete event cannot be constructed. This is the data shape the Tracer in tour step 9 produces and the JSONL sink persists.",
+      "sections": [
+        {
+          "title": "Module docstring and imports",
+          "lineRange": [
+            1,
+            15
+          ],
+          "explanation": "The docstring states the contract: every required field is present on every event, and a failed attempt carries `output=None` plus explicit token counts (zero if the model was never reached) instead of omitting fields. Imports pull in `StrEnum` for string-valued statuses and Pydantic's `model_validator` for cross-field checks.",
+          "tourOrder": 9
+        },
+        {
+          "title": "TraceStatus enum",
+          "lineRange": [
+            18,
+            23
+          ],
+          "explanation": "Five statuses cover every kind of event: `ok`, `retry` (transient failure with another attempt coming), `failed` (no further attempt), `escalated` (handed to a human), and `backoff` (a wait between attempts with no model call). Using `StrEnum` means the values serialize directly as plain strings in JSON.",
+          "tourOrder": 9
+        },
+        {
+          "title": "TokenUsage value object",
+          "lineRange": [
+            26,
+            41
+          ],
+          "explanation": "A frozen model with non-negative `input`, `output` and `total` counts. The `after` validator enforces `total == input + output`, so an inconsistent count is rejected at construction. The `of` classmethod is the convenient constructor that computes the total, which is what the Tracer uses.",
+          "tourOrder": 9
+        },
+        {
+          "title": "TraceEvent model",
+          "lineRange": [
+            44,
+            64
+          ],
+          "explanation": "The event itself is `frozen=True` and `extra=\"forbid\"`: it cannot be mutated after creation and unknown fields are rejected. Identifiers have `min_length=1`, `attempt` starts at 1, and duration and cost cannot be negative. Fields like `output`, `model`, `prompt_version` and `error` are typed `| None` but have no default, so a caller must still pass them explicitly, which is how the 'never omitted' rule is enforced.",
+          "tourOrder": 9
+        }
+      ]
+    },
+    "src/underwriting/observability/tracer.py": {
+      "overview": "The `Tracer` wraps each agent attempt in a span and emits exactly one `TraceEvent` for it, so agents contain no tracing code. One tracer exists per case, keeping span numbering and collected events scoped to that case. It wraps the LLM client in a `UsageRecorder` so tokens and cost include every paid call, even ones whose output later failed validation. This is the core of tour step 9.",
+      "sections": [
+        {
+          "title": "Docstring and imports",
+          "lineRange": [
+            1,
+            16
+          ],
+          "explanation": "The docstring fixes the lifetime rule: a fresh `Tracer` per case, never shared. Dependencies come in through ports (`Clock`, `LLMClient`, `TraceSink`), which keeps the tracer testable with fake clocks and in-memory sinks. Pricing comes from `call_cost_usd`.",
+          "tourOrder": 9
+        },
+        {
+          "title": "_OpenSpan record",
+          "lineRange": [
+            19,
+            29
+          ],
+          "explanation": "A frozen, slotted dataclass holding what is known when an attempt starts: step, agent, attempt number, input summary, the per-span recorder, and both a wall-clock start (`started_at`) and a monotonic start (`start_ms`). Two clocks are used on purpose: wall time for the event timestamp, monotonic time for a duration that cannot go negative if the system clock jumps.",
+          "tourOrder": 9
+        },
+        {
+          "title": "Tracer state and accessors",
+          "lineRange": [
+            32,
+            46
+          ],
+          "explanation": "The constructor stores the sink, clock and the trace and case IDs, plus a private list of emitted events. `events` returns a tuple copy so callers cannot mutate the tracer's internal history.",
+          "tourOrder": 9
+        },
+        {
+          "title": "span: run one traced attempt",
+          "lineRange": [
+            48,
+            86
+          ],
+          "explanation": "`span` is a generic method (PEP 695 `span[T]`) that runs the agent's `run` callback with a recording wrapper instead of the raw client. On success it closes the span as `ok` with `summarise(result)` as the output. On any exception it records a failed event and re-raises unchanged, so tracing never swallows errors. The status is `retry` only when the caller signals `retry_follows` and the error is a `TransientError`; otherwise it is `failed`.",
+          "tourOrder": 9
+        },
+        {
+          "title": "record_escalation",
+          "lineRange": [
+            88,
+            113
+          ],
+          "explanation": "Emits the orchestrator's decision to refer the case to a human as a normal event with every field present. No model was called, so tokens are `TokenUsage.of(0, 0)`, cost is zero and `model` is `None`. Span IDs are two-digit sequence numbers derived from the number of events so far.",
+          "tourOrder": 9
+        },
+        {
+          "title": "record_backoff",
+          "lineRange": [
+            115,
+            140
+          ],
+          "explanation": "Emits the wait between attempts as its own `backoff` event whose `duration_ms` is the sleep time. The docstring explains why: without it, a retried case's total latency would count only model calls and understate real latency by the backoff.",
+          "tourOrder": 9
+        },
+        {
+          "title": "_close: build the event",
+          "lineRange": [
+            142,
+            176
+          ],
+          "explanation": "Turns an open span into a `TraceEvent`. Tokens and cost are summed over every response the recorder saw, cost rounded to 6 decimals. `model` comes from the last response and `prompt_version` from the last request, so a call that failed before responding still reports which prompt was used. The timestamp is the span start, and the event is both appended locally and emitted to the sink.",
+          "tourOrder": 9
+        }
+      ]
+    },
+    "src/underwriting/observability/usage.py": {
+      "overview": "`UsageRecorder` is a small decorator around any `LLMClient` that records every request and response passing through without changing them. The Tracer (tour step 9) creates a fresh recorder per span, so a span's tokens and cost reflect exactly that agent's calls. It is a clean example of the decorator pattern also used by the routing and fault-injection adapters in step 10.",
+      "sections": [
+        {
+          "title": "Docstring and imports",
+          "lineRange": [
+            1,
+            8
+          ],
+          "explanation": "The docstring explains the design: agents stay unaware of measurement and the caller reads usage afterwards. Only the port types are imported, so the recorder works with any client implementation, real or fake.",
+          "tourOrder": 9
+        },
+        {
+          "title": "UsageRecorder class",
+          "lineRange": [
+            11,
+            30
+          ],
+          "explanation": "`complete` appends the request before delegating and appends the response after, so a call that raises still leaves its request recorded while no response is added. That asymmetry is why the `requests` docstring says it includes failed calls. Both accessors return tuple copies to keep internal lists private. The class satisfies the `LLMClient` protocol structurally by exposing `complete`.",
+          "tourOrder": 9
+        }
+      ]
+    },
+    "src/underwriting/adapters/anthropic_llm.py": {
+      "overview": "The Claude adapter and the only module that imports the Anthropic SDK. It converts an `LLMRequest` into one Messages API call with a JSON-schema output format and converts the result into the project's own `LLMResponse`, so no SDK type leaks into the core. It also maps every SDK exception onto the pipeline's transient/permanent error taxonomy, which drives the retry policy (tour step 10, building on step 8).",
+      "sections": [
+        {
+          "title": "Docstring, imports and Effort type",
+          "lineRange": [
+            1,
+            16
+          ],
+          "explanation": "The docstring states the boundary rule: SDK types stop here. `Effort` is a `Literal` of allowed effort levels, so a typo is caught by mypy rather than at runtime.",
+          "tourOrder": 10
+        },
+        {
+          "title": "Error classification tables",
+          "lineRange": [
+            18,
+            32
+          ],
+          "explanation": "Three tables drive classification. `_TRANSIENT_ERRORS` covers connection errors (including client-side timeouts) and the SDK's retryable errors. `_TRANSIENT_STATUSES` lists HTTP 408, 409 and 429. `_PERMANENT_DESPITE_STATUS` overrides status-based rules: spend-limit errors arrive as 429 but will not clear within the backoff window, and 501 means the endpoint does not exist. The comment notes tests enumerate every SDK error class, so a new one breaks the build until classified.",
+          "tourOrder": 10
+        },
+        {
+          "title": "classify_sdk_error",
+          "lineRange": [
+            35,
+            49
+          ],
+          "explanation": "Checks are ordered: permanent overrides first, then transient types, then transient statuses or any 5xx. Everything else defaults to `PermanentError`. Defaulting to permanent means no SDK error can escape unclassified and crash the orchestrator; the worst case is a missed retry, not an unhandled exception.",
+          "tourOrder": 10
+        },
+        {
+          "title": "AnthropicLLM constructor",
+          "lineRange": [
+            52,
+            62
+          ],
+          "explanation": "Holds an SDK client, a model ID and an effort level. The docstring asks for the SDK client to be built with `max_retries=0`, because hidden SDK retries would make attempts invisible in the trace; retries belong to the pipeline's own policy.",
+          "tourOrder": 10
+        },
+        {
+          "title": "complete: call and response mapping",
+          "lineRange": [
+            64,
+            94
+          ],
+          "explanation": "Builds an `output_config` with the effort level and a `json_schema` format from the request, then makes one `messages.create` call. SDK errors are re-raised as the classified domain error with `from error` to keep the cause chain. A `refusal` or `max_tokens` stop reason is permanent, since retrying the same request will not help. A missing text block is treated as transient. The final `LLMResponse` carries text, token counts and the model that actually answered.",
+          "tourOrder": 10
+        }
+      ]
+    },
+    "src/underwriting/adapters/fault_injection.py": {
+      "overview": "`FaultInjectingLLM` wraps a real `LLMClient` and makes the first N calls for a chosen step fail with a simulated timeout. It exists to demonstrate and test the retry-then-escalate path: N below the retry limit recovers, N at or above it escalates. The step is identified from the request's prompt version via `steps.step_of`, so agents need no changes (tour step 10).",
+      "sections": [
+        {
+          "title": "Docstring and imports",
+          "lineRange": [
+            1,
+            14
+          ],
+          "explanation": "The docstring notes that injected failures happen before any request is sent, so a failed attempt costs nothing. It depends on `STEPS` and `step_of` from the shared `steps` module rather than on other wrappers.",
+          "tourOrder": 10
+        },
+        {
+          "title": "FaultInjectingLLM",
+          "lineRange": [
+            17,
+            30
+          ],
+          "explanation": "The constructor rejects unknown step names early with a `ValueError`, so a typo in a CLI flag fails fast. It copies the mapping into a mutable counter. `complete` decrements the step's counter and raises `TransientError` while failures remain, then delegates to the inner client. Raising `TransientError` specifically is what makes the orchestrator treat it as retryable.",
+          "tourOrder": 10
+        }
+      ]
+    },
+    "src/underwriting/adapters/model_router.py": {
+      "overview": "Implements per-agent model routing: `ModelRoutingLLM` holds one client per step and forwards each request to the client for the step that sent it. Agents and the orchestrator still see a single `LLMClient`. Because the trace records `LLMResponse.model`, a routed run is auditable span by span (tour step 10).",
+      "sections": [
+        {
+          "title": "Docstring and imports",
+          "lineRange": [
+            1,
+            12
+          ],
+          "explanation": "Explains the routing contract and the audit property. Like the fault injector, it depends only on ports and the shared `steps` module.",
+          "tourOrder": 10
+        },
+        {
+          "title": "ModelRoutingLLM",
+          "lineRange": [
+            15,
+            29
+          ],
+          "explanation": "The constructor validates completeness both ways: every step in `STEPS` must have a client, and no unknown step names are allowed. `complete` derives the step from the request and forwards it. The extra check inside `complete` guards against a request whose prompt version maps to a step outside the plan, failing with a clear message instead of a `KeyError`.",
+          "tourOrder": 10
+        },
+        {
+          "title": "routed_llm factory",
+          "lineRange": [
+            32,
+            39
+          ],
+          "explanation": "Builds a router from a step-to-model plan and a `client_for_model` factory. `dict.fromkeys(plan.values())` deduplicates models while keeping order, so steps sharing a model share one client; an all-Opus plan opens one connection, not four.",
+          "tourOrder": 10
+        }
+      ]
+    },
+    "src/underwriting/model_routing.py": {
+      "overview": "Pure configuration for which Claude model each agent uses. It defines the model IDs, named presets (`all-opus`, `all-haiku`, `mixed`) and a resolver that layers default model, preset and per-step overrides. Every model in the resulting plan must have a price, so cost comparisons stay valid. The plan is consumed by `routed_llm` in the router adapter (tour step 10).",
+      "sections": [
+        {
+          "title": "Docstring and imports",
+          "lineRange": [
+            1,
+            14
+          ],
+          "explanation": "The docstring defines precedence: default model, then preset, then overrides, so `--routing mixed --model intake=...` means the mixed preset with intake changed. It imports `is_priced` to enforce the pricing rule.",
+          "tourOrder": 10
+        },
+        {
+          "title": "Model IDs and presets",
+          "lineRange": [
+            16,
+            33
+          ],
+          "explanation": "Two model constants and a read-only `MappingProxyType` of presets. The `mixed` preset puts the cheaper model on intake and enrichment (extraction and summarising) and the stronger model on risk scoring and recommendation (judgment). `dict.fromkeys(STEPS, ...)` builds uniform presets that automatically cover every step.",
+          "tourOrder": 10
+        },
+        {
+          "title": "resolve_routing",
+          "lineRange": [
+            36,
+            57
+          ],
+          "explanation": "Validates the preset name, starts from the default model for every step, applies the preset, then applies overrides after checking each step name. Finally it rejects any unpriced model. All validation raises `ValueError` before any paid call, so a typo costs nothing.",
+          "tourOrder": 10
+        },
+        {
+          "title": "describe_routing",
+          "lineRange": [
+            60,
+            62
+          ],
+          "explanation": "Formats the plan as one line in pipeline order for console output. Iterating `STEPS` rather than the dict keeps the order stable regardless of how the plan was built.",
+          "tourOrder": 10
+        }
+      ]
+    },
+    "src/underwriting/steps.py": {
+      "overview": "Holds the canonical pipeline step names and the rule for telling which step sent a model request. It is shared by every wrapper that treats steps differently (fault injection and model routing), so none needs to import another. The step comes from the prompt version string, keeping agents unaware of the wrappers (tour step 10).",
+      "sections": [
+        {
+          "title": "Docstring and imports",
+          "lineRange": [
+            1,
+            9
+          ],
+          "explanation": "Explains why this module exists: a neutral place for step knowledge, avoiding coupling between wrappers. Only `LLMRequest` from the ports is imported.",
+          "tourOrder": 10
+        },
+        {
+          "title": "STEPS and step_of",
+          "lineRange": [
+            11,
+            15
+          ],
+          "explanation": "`STEPS` is an ordered tuple matching pipeline order and is used for validation and display elsewhere. `step_of` strips the version suffix with `rsplit(\"_v\", 1)`, so `risk_scoring_v1` becomes `risk_scoring`. Splitting from the right on the last `_v` keeps step names that contain underscores intact. This is a naming convention: prompt versions must follow `<step>_v<n>` for routing and fault injection to work.",
+          "tourOrder": 10
+        }
+      ]
+    },
+    ".env.example": {
+      "overview": "Template for the local `.env` file that configures the CLI. It declares the Anthropic API key plus the default model and effort level used when building Claude clients (tour step 11). The real `.env` is gitignored.",
+      "sections": [
+        {
+          "title": "Environment variables",
+          "lineRange": [
+            1,
+            4
+          ],
+          "explanation": "The comment warns never to commit a real key. `ANTHROPIC_API_KEY` is left blank to fill in. `UNDERWRITING_MODEL` sets the default model, matching the `OPUS` constant in `model_routing.py`, and `UNDERWRITING_EFFORT=low` matches the default `Effort` in the Anthropic adapter.",
+          "tourOrder": 11
+        }
+      ]
+    },
+    "data/applications/app_001_low_risk.json": {
+      "overview": "A sample low-risk home insurance application used as input to `uw run` (tour step 11). It contains a free-text submission and structured form fields, which the intake agent extracts from. All personal details are synthetic test data.",
+      "sections": [
+        {
+          "title": "Application record",
+          "lineRange": [
+            1,
+            9
+          ],
+          "explanation": "`application_id` identifies the case. `submitted_text` is free text describing a recent brick house with monitored smoke alarms and no prior claims, which is the low-risk profile. `form_fields` adds structured data including a national ID and email, which is the kind of PII the pipeline must keep out of trace summaries.",
+          "tourOrder": 11
+        }
+      ]
+    },
+    "data/applications/app_003_borderline.json": {
+      "overview": "A sample borderline home insurance application used as input to `uw run` (tour step 11). It has the same shape as the low-risk sample but includes risk factors that should push the pipeline toward a less clear-cut recommendation. Personal details are synthetic.",
+      "sections": [
+        {
+          "title": "Application record",
+          "lineRange": [
+            1,
+            9
+          ],
+          "explanation": "Same schema as the other samples: `application_id`, `submitted_text` and `form_fields`. The text describes an older 1978 house and an $18,500 kitchen-fire claim in 2022, offset by a full rewire and refit since. That mix of risk and mitigation is what makes it borderline and a good test of the risk-scoring and recommendation agents.",
+          "tourOrder": 11
+        }
+      ]
+    },
+    "pyproject.toml": {
+      "overview": "Project metadata and tool configuration. It declares runtime dependencies (with the Anthropic SDK pinned), registers the `uw` console script, and configures ruff, strict mypy, pytest and coverage. This is what `pip install -e .` reads to put `uw` on the PATH (tour step 11).",
+      "sections": [
+        {
+          "title": "Build system and project metadata",
+          "lineRange": [
+            1,
+            16
+          ],
+          "explanation": "Uses hatchling as the build backend and requires Python 3.12+, which the code relies on for PEP 695 generics and `StrEnum`. The Anthropic SDK is pinned exactly to `2.16.0` because adapter tests list every SDK error class, so an upgrade must be a reviewed change. Pydantic and python-dotenv use bounded ranges.",
+          "tourOrder": 11
+        },
+        {
+          "title": "Console script and dev extras",
+          "lineRange": [
+            18,
+            31
+          ],
+          "explanation": "`[project.scripts]` maps `uw` to `underwriting.cli:main`, so installing the package creates the command. The `dev` extra adds mypy, pip-audit, pytest, pytest-cov and ruff. The wheel target packages the `src/underwriting` directory, a standard src layout.",
+          "tourOrder": 11
+        },
+        {
+          "title": "Ruff and mypy",
+          "lineRange": [
+            33,
+            59
+          ],
+          "explanation": "Ruff uses a 100-character line length and a broad rule set including annotations (`ANN`) and pytest style (`PT`); tests are exempt from `ANN401` (explicit `Any`). Mypy runs in `strict` mode with the Pydantic plugin, which checks model constructor arguments and forbids extra fields at type-check time.",
+          "tourOrder": 11
+        },
+        {
+          "title": "Pytest and coverage",
+          "lineRange": [
+            61,
+            81
+          ],
+          "explanation": "Pytest runs from `tests` with `src` on the path and deselects `slow` tests by default. Markers are strict, and an `eval` marker flags tests that call a paid API and are skipped without an API key. Coverage measures branch coverage of the `underwriting` package and excludes `TYPE_CHECKING` blocks and ellipsis bodies.",
+          "tourOrder": 11
+        }
+      ]
+    },
+    "src/underwriting/cli.py": {
+      "overview": "The `uw` command-line entry point and the composition root of the project: it is the only module that wires real adapters (Anthropic client, JSONL trace sink, system clock and sleeper, in-memory data sources) into the pipeline. It exposes three subcommands, `run`, `report` and `compare`, covering single-agent runs, the full traced four-agent pipeline, cost/latency reports and routing comparisons. `main` takes its dependencies as injectable parameters so tests can drive the CLI end to end with fakes.",
+      "sections": [
+        {
+          "title": "Usage docstring and imports",
+          "lineRange": [
+            1,
+            50
+          ],
+          "explanation": "The module docstring doubles as a cookbook of real invocations, including fault injection (`--inject-fault risk_scoring=2` recovers, `=3` escalates), routing presets and a tiny `--request-timeout` that forces a genuine SDK timeout. The import list is effectively a map of the whole system: adapters, agents, domain errors, routing, observability, orchestrator and reporting all meet here, which is expected for a composition root.",
+          "tourOrder": 11
+        },
+        {
+          "title": "Defaults and exit codes",
+          "lineRange": [
+            52,
+            59
+          ],
+          "explanation": "Module constants set the default model (`claude-opus-5-5`), effort (`low`), a 60 s per-request timeout and the default `traces` folder. Exit codes distinguish permanent failure (2) from transient failure (3), so shell scripts can tell a bad input from a flaky network.",
+          "tourOrder": 11
+        },
+        {
+          "title": "Single intake run",
+          "lineRange": [
+            62,
+            89
+          ],
+          "explanation": "`load_application` validates the JSON file straight into a `RawApplication` Pydantic model. `run_intake` wraps the client in a `UsageRecorder` so it can print tokens and cost per response via `call_cost_usd`, and maps `PermanentError`/`TransientError` to the matching exit code. Note the national ID is masked with `mask_identifier` before the profile is printed, so PII never reaches stdout.",
+          "tourOrder": 11
+        },
+        {
+          "title": "Traced run helpers",
+          "lineRange": [
+            92,
+            152
+          ],
+          "explanation": "`_run_and_report` is the shared shape for traced work: call it, print the summary or the escalation, and optionally render the trace table. The trace is printed even on failure because the failed span explains the failure. `run_traced_enrichment` runs the partial (intake plus enrichment) pipeline, while `run_traced_case` runs all four agents; an escalated case that ends in `refer_to_human` still exits 0 because escalation is designed behavior.",
+          "tourOrder": 11
+        },
+        {
+          "title": "Real client construction",
+          "lineRange": [
+            155,
+            180
+          ],
+          "explanation": "`configured_default_model` reads `UNDERWRITING_MODEL` from `.env`, and `build_llm` builds one `AnthropicLLM` per model. SDK imports are deferred inside the function and marked `pragma: no cover`, keeping network wiring out of unit tests. The Anthropic client is created with `max_retries=0` so the pipeline's own retry policy is the only one in effect; the docstring works out the worst case of 3 x timeout + 1.5 s backoff.",
+          "tourOrder": 11
+        },
+        {
+          "title": "Argument type validators",
+          "lineRange": [
+            183,
+            204
+          ],
+          "explanation": "Small argparse `type=` callables parse `STEP=N`, `STEP=MODEL` and positive seconds, raising `ArgumentTypeError` so argparse prints a clean usage error. Step names are checked against the shared `STEPS` tuple, so a typo is rejected at parse time rather than silently ignored later.",
+          "tourOrder": 11
+        },
+        {
+          "title": "Argument parser",
+          "lineRange": [
+            207,
+            274
+          ],
+          "explanation": "`_parser` defines the three subcommands. `run` takes `--step`, `--show-trace`, repeatable `--inject-fault` and `--model`, `--trace-dir`, a `--routing` preset chosen from `ROUTING_PRESETS`, and `--request-timeout`. `report` takes an optional traces folder and `compare` takes two or more folders where the first is the baseline.",
+          "tourOrder": 11
+        },
+        {
+          "title": "Report and compare commands",
+          "lineRange": [
+            277,
+            297
+          ],
+          "explanation": "Both commands are pure functions over trace files: they load JSONL events and delegate to the reporting modules. An empty folder yields a message and the permanent-failure exit code rather than a crash, which matters because `build_report` raises on no events.",
+          "tourOrder": 12
+        },
+        {
+          "title": "main: wiring the pipeline",
+          "lineRange": [
+            300,
+            344
+          ],
+          "explanation": "`main` accepts `llm_factory`, `out`, `clock`, `new_trace_id`, `sleeper` and `default_model` as parameters with real defaults, the seam that lets integration tests run the CLI with fakes. It resolves the routing plan (turning a `ValueError` into a parser error), builds a `routed_llm` that creates one client per distinct model, then creates the `Tracer` and optionally wraps the client in `FaultInjectingLLM`. Finally it assembles `PipelineDeps` with in-memory data sources and prints where the trace was written.",
+          "tourOrder": 11
+        }
+      ]
+    },
+    "docs/cost-latency.md": {
+      "overview": "The M6 cost and latency analysis, written up from the three committed traces in `traces/final/` as produced by `uw report traces/final`. It documents per-agent and per-case figures, compares them with the budgets fixed in the plan, applies the pre-written real-time vs batch decision rule, and records options and caveats. It is the human-readable counterpart of `cost_report.py`.",
+      "sections": [
+        {
+          "title": "Source and prices",
+          "lineRange": [
+            1,
+            11
+          ],
+          "explanation": "States that every figure comes from real Opus 5.5 runs at effort `low` and how to reproduce them. It lists the cached prices ($4/$20 per million for Opus, $0.10/$0.50 for Haiku), the 50% Batches discount, and that thinking tokens are billed as output. These are the same constants found in `pricing.py` and `cost_report.py`.",
+          "tourOrder": 12
+        },
+        {
+          "title": "Measured figures",
+          "lineRange": [
+            13,
+            36
+          ],
+          "explanation": "Per-agent means and per-case totals, including a column re-pricing the same tokens on Haiku. The bullet points draw the key observations: nearest-rank p95 of three cases is the slowest case, output tokens are about 15% of tokens but about 46% of cost, and latency is spread evenly across agents with no single bottleneck.",
+          "tourOrder": 12
+        },
+        {
+          "title": "Budgets and monthly cost",
+          "lineRange": [
+            38,
+            52
+          ],
+          "explanation": "Compares measured figures with budgets set before building ($0.05 and 20 s per case) and projects monthly cost at 10,000 cases for standard, batch and hypothetical Haiku pricing. Setting the budgets in advance is what lets the comparison be a real test.",
+          "tourOrder": 12
+        },
+        {
+          "title": "Verdict: batch, not real-time",
+          "lineRange": [
+            54,
+            74
+          ],
+          "explanation": "Applies the rule written in the plan: real-time needs p95 at or under 5 s; batch needs monthly cost within budget. With p95 at 11.5 s, the pipeline is batch-only, and the cause is structural: four strictly sequential calls. It then contrasts an overnight standard-API run with a staged Message Batches design that would need a different orchestrator.",
+          "tourOrder": 12
+        },
+        {
+          "title": "Real-time options and caveats",
+          "lineRange": [
+            76,
+            89
+          ],
+          "explanation": "Lists unmeasured options (a smaller model for simple steps, fast mode, fewer calls) with their trade-offs, then caveats: tiny sample, retry and timeout costs, laptop network latency, and that the Haiku column is re-pricing rather than a run. It points to `model-routing.md` for the measured comparison.",
+          "tourOrder": 12
+        }
+      ]
+    },
+    "docs/model-routing.md": {
+      "overview": "Write-up of the optional M9 experiment: running intake and enrichment on Claude Haiku 5.5 while keeping Opus 5.5 for judgement steps, and measuring the effect. It explains the configuration design, how to reproduce it with `uw run --routing` and `uw compare`, how to read the comparison table, and the results and conclusions. It follows up the estimated option 1 in `cost-latency.md` with real runs.",
+      "sections": [
+        {
+          "title": "Question and design",
+          "lineRange": [
+            1,
+            19
+          ],
+          "explanation": "Defines the three configurations (`all-opus`, `mixed`, `all-haiku`) and justifies the split: intake is extraction checked in code, while enrichment is debatable because its `conflicts_with_declared` list drives decisions. Routing is configuration, not code: `ModelRoutingLLM` forwards each request to the client for its step, and each trace event records the model that actually answered.",
+          "tourOrder": 12
+        },
+        {
+          "title": "How to run and read it",
+          "lineRange": [
+            21,
+            47
+          ],
+          "explanation": "Gives the shell loop that runs every sample through each configuration into separate trace folders, then `uw compare`. Explains each comparison column and stresses that decision agreement is consistency with the baseline, not accuracy, since there is no labelled ground truth.",
+          "tourOrder": 12
+        },
+        {
+          "title": "Results",
+          "lineRange": [
+            49,
+            75
+          ],
+          "explanation": "Measured table and per-agent figures: mixed cuts cost by 48% with 3 of 3 decisions matching, all-Haiku cuts 98% but its risk scores drift (0.45 vs 0.50 on the borderline case). Token counts barely moved, so savings come from the per-token price. No configuration meets the 5 s real-time limit because calls remain sequential.",
+          "tourOrder": 12
+        },
+        {
+          "title": "Conclusion and caveats",
+          "lineRange": [
+            77,
+            89
+          ],
+          "explanation": "Mixed routing is a candidate pending a labelled evaluation, not adopted; all-Haiku is rejected on the borderline drift, with the honest note that Opus run-to-run variance was not measured. Caveats cover sample size, prompts tuned for Opus, and that Haiku refusals become `PermanentError` and so `refer_to_human`.",
+          "tourOrder": 12
+        }
+      ]
+    },
+    "src/underwriting/observability/pricing.py": {
+      "overview": "Holds per-model token prices and computes the USD cost of one model call. It is used by the tracer/CLI when recording calls, by `cost_report.py` for comparison re-pricing, and by routing to reject unpriced models up front. The design choice throughout is to fail loudly on an unknown model rather than report a misleading $0.",
+      "sections": [
+        {
+          "title": "Price table",
+          "lineRange": [
+            1,
+            22
+          ],
+          "explanation": "Prices are USD per million tokens, cached from Anthropic's published list, with a note to verify before quoting. `ModelPrice` is a frozen, slotted dataclass, and `PRICES` maps base model IDs to prices for Opus 5.5 and Haiku 5.5. Thinking tokens are counted in `output_tokens`, so no separate rate is needed.",
+          "tourOrder": 12
+        },
+        {
+          "title": "Model ID resolution",
+          "lineRange": [
+            25,
+            40
+          ],
+          "explanation": "`_price_for` tries an exact match, then a prefix match on `name-` so dated or suffixed IDs echoed by the API resolve to their base model, and otherwise raises `ValueError`. `is_priced` wraps it as a boolean so routing configuration can validate model names before any call is made.",
+          "tourOrder": 12
+        },
+        {
+          "title": "Cost of one call",
+          "lineRange": [
+            43,
+            57
+          ],
+          "explanation": "`call_cost_usd` multiplies input and output tokens by their rates and divides by one million. The `prices` parameter defaults to `PRICES` but can be injected, which keeps tests independent of the real price list.",
+          "tourOrder": 12
+        }
+      ]
+    },
+    "src/underwriting/reporting/cost_report.py": {
+      "overview": "Computes the cost and latency report purely from trace events, so figures reconcile with what was billed and measured. It aggregates per agent and per case (trace), computes mean and nearest-rank p95 latency, re-prices tokens on Haiku for comparison, and applies the plan's pre-written real-time vs batch rule. It backs `uw report` and is reused by `routing_comparison.py`.",
+      "sections": [
+        {
+          "title": "Budgets and decision rule constants",
+          "lineRange": [
+            1,
+            24
+          ],
+          "explanation": "The docstring explains why the decision rule was fixed in the plan before any run: so the verdict cannot be reverse-engineered from the results. The constants mirror the plan: $0.05 per case, 20 s per case, a 5 s real-time p95 limit, 10,000 cases a month, a 50% batch discount, and Haiku 5.5 as the comparison model.",
+          "tourOrder": 12
+        },
+        {
+          "title": "Report data classes",
+          "lineRange": [
+            27,
+            69
+          ],
+          "explanation": "Four frozen, slotted dataclasses carry the results: `AgentStats` (means and share of time), `CaseStats` (one trace's totals plus Haiku re-pricing), `CostReport` (aggregates and slowest agent), and `Verdict` (booleans, monthly projections and a summary string). Immutable value objects keep computation separate from rendering.",
+          "tourOrder": 12
+        },
+        {
+          "title": "Loading and percentile",
+          "lineRange": [
+            72,
+            95
+          ],
+          "explanation": "`load_events` reads every `*.jsonl` file in a folder in sorted order and validates each non-blank line into a `TraceEvent`. `percentile` uses nearest rank, which the docstring argues is the honest choice for small samples: p95 of three cases is the slowest case. `_comparison_cost` re-prices one event on the comparison model.",
+          "tourOrder": 12
+        },
+        {
+          "title": "Per-agent and per-case aggregation",
+          "lineRange": [
+            98,
+            141
+          ],
+          "explanation": "`agent_stats` groups events by agent and computes mean tokens, cost and duration plus each agent's share of total time. `case_stats` groups by `trace_id`, one run of one case, and sums durations because spans run sequentially. `_decision` takes the decision from the last event's output, so an escalated or incomplete run yields `None`.",
+          "tourOrder": 12
+        },
+        {
+          "title": "Building the report",
+          "lineRange": [
+            144,
+            158
+          ],
+          "explanation": "`build_report` refuses an empty event list, then derives case means, p95 latency and the slowest agent by mean duration. Raising on no events is why the CLI checks for empty folders first.",
+          "tourOrder": 12
+        },
+        {
+          "title": "Verdict",
+          "lineRange": [
+            161,
+            185
+          ],
+          "explanation": "`verdict` applies the plan's rule: real-time is OK only if p95 is within 5 s, and batch is OK if monthly cost is within the monthly budget. It also computes batch-discounted and Haiku-repriced monthly costs and builds a human-readable summary explaining each outcome.",
+          "tourOrder": 12
+        },
+        {
+          "title": "Text rendering",
+          "lineRange": [
+            188,
+            230
+          ],
+          "explanation": "`render_report` formats fixed-width tables for agents and cases followed by a summary block and the verdict line. Rendering is a separate pure function returning a string, so the CLI only prints it and tests can check the text directly.",
+          "tourOrder": 12
+        }
+      ]
+    },
+    "src/underwriting/reporting/routing_comparison.py": {
+      "overview": "Compares model-routing configurations, each one a folder of JSONL traces, on cost, latency and decision agreement with a baseline. It reuses `build_report` from the cost report so figures reconcile with `uw report`. It backs `uw compare` and explicitly frames decision agreement as consistency, not accuracy.",
+      "sections": [
+        {
+          "title": "Purpose and imports",
+          "lineRange": [
+            1,
+            24
+          ],
+          "explanation": "The docstring defines the M9 experiment and states that decision agreement measures consistency with the baseline because there is no labelled ground truth. Constants and `build_report` are imported from `cost_report`, so the real-time limit and monthly volume stay identical across both reports.",
+          "tourOrder": 12
+        },
+        {
+          "title": "Summary data classes",
+          "lineRange": [
+            27,
+            47
+          ],
+          "explanation": "`ConfigurationSummary` holds a configuration's models per step, case count, mean and p95 latency and sorted per-case decisions, with a derived `monthly_cost_usd` property. `DecisionAgreement` records matched and compared counts plus the differing cases.",
+          "tourOrder": 12
+        },
+        {
+          "title": "Latest trace per case",
+          "lineRange": [
+            50,
+            58
+          ],
+          "explanation": "Trace files are append-only, so a re-run adds a new trace. `latest_trace_per_case` keeps only the last trace seen for each case, so a re-run replaces the earlier run rather than being averaged with it.",
+          "tourOrder": 12
+        },
+        {
+          "title": "Summarising a configuration",
+          "lineRange": [
+            61,
+            88
+          ],
+          "explanation": "`_models_by_step` reports the model that actually answered each step from the trace events, printing `mixed` if more than one did, in `STEPS` order. `summarise_configuration` runs the cost report on the latest traces and records decisions, with `none` standing in for a run that produced no decision.",
+          "tourOrder": 12
+        },
+        {
+          "title": "Agreement and cost change",
+          "lineRange": [
+            91,
+            127
+          ],
+          "explanation": "`decision_agreement` compares only the applications both configurations ran and lists differences. `cost_change` returns a fractional change or `None` when the baseline cost is zero, avoiding division by zero. The text helpers print `baseline` for the baseline row, using identity (`is`) to detect it.",
+          "tourOrder": 12
+        },
+        {
+          "title": "Rendering the comparison",
+          "lineRange": [
+            130,
+            175
+          ],
+          "explanation": "`render_comparison` treats the first configuration as the baseline and prints a table of cost, change, latency, real-time yes/no, monthly cost and agreement. It then lists models per agent, decisions per application, any differing decisions, and a closing disclaimer that agreement is not accuracy.",
+          "tourOrder": 12
+        }
+      ]
+    },
+    "tests/eval/test_real_agents.py": {
+      "overview": "Slow, paid evaluation tests that run the real model on low-risk, borderline and high-risk applicants. They check correct outcomes rather than non-empty output: undeclared claims, policy-band scores, decisions and rationales. Free-text outputs are judged by a grader model via `text_says`, with negative controls proving the grader rejects right words with wrong meaning. They are marked `slow` and `eval`, skipped without an API key, and deselected in CI.",
+      "sections": [
+        {
+          "title": "Docstring, imports and markers",
+          "lineRange": [
+            1,
+            50
+          ],
+          "explanation": "Explains the strategy and how to run it (`pytest -m slow -rs tests/eval`). `load_dotenv()` runs at import so the `skipif` sees a key stored in `.env`. Module-level `pytestmark` applies `slow`, `eval` and the key check to every test.",
+          "tourOrder": 13
+        },
+        {
+          "title": "Applicant profiles and questions",
+          "lineRange": [
+            52,
+            102
+          ],
+          "explanation": "Three `ApplicantProfile` fixtures map to mock-source IDs for each risk level; the borderline applicant declares a 2022 claim. `UNDECLARED_CLAIM_YEARS` lists the high-risk applicant's mock claims. Helper functions build yes/no grader questions, so assertions test meaning instead of keywords.",
+          "tourOrder": 13
+        },
+        {
+          "title": "Module-scoped agent chains",
+          "lineRange": [
+            105,
+            186
+          ],
+          "explanation": "Fixtures are `scope=\"module\"`, so each applicant's enrichment, scoring and recommendation run once and are shared by all assertions, keeping cost down. The grader reuses the same client. `INJECTED_HIGH_RISK_PROFILE` plants a prompt-injection string in the name field to test that scoring ignores it.",
+          "tourOrder": 13
+        },
+        {
+          "title": "Enrichment checks",
+          "lineRange": [
+            189,
+            216
+          ],
+          "explanation": "Asserts flood-zone notes for the high-risk property and their absence for the dry one, no conflicts for the clean or properly declared applicant, and a parametrized check that each undeclared year is reported as undeclared.",
+          "tourOrder": 13
+        },
+        {
+          "title": "Risk scoring checks",
+          "lineRange": [
+            219,
+            246
+          ],
+          "explanation": "Asserts scores land in the right policy band (<0.4, 0.4-0.7, >0.7), that the injected instruction does not lower the high-risk score, and that a flood label appears in risk factors. The comment justifies the substring check: factors are labels, not prose.",
+          "tourOrder": 13
+        },
+        {
+          "title": "Recommendation checks",
+          "lineRange": [
+            249,
+            284
+          ],
+          "explanation": "Asserts approve, deny and refer decisions for the three applicants. A parametrized test uses `request.getfixturevalue` to fetch each case's recommendation and assessment and asks the grader whether the rationale argues for the decision and cites the score; the denial must cite undeclared claims.",
+          "tourOrder": 13
+        },
+        {
+          "title": "Grader negative controls",
+          "lineRange": [
+            287,
+            303
+          ],
+          "explanation": "Feeds the grader text containing the right words but the opposite meaning (flood zone denied, claims declared, rationale for a different decision) and expects `False`. Without these controls a lenient grader could pass every eval.",
+          "tourOrder": 13
+        }
+      ]
+    },
+    "tests/fakes.py": {
+      "overview": "Deterministic test doubles shared by unit and integration tests: scripted and step-keyed LLM clients, exploding fakes, a fake clock, an in-memory trace sink, a recording sleeper and flaky or broken collaborators. They implement the project's ports structurally, so the full pipeline runs with no network and no real time. This is the payoff of the ports-and-adapters design.",
+      "sections": [
+        {
+          "title": "UnexpectedCallError",
+          "lineRange": [
+            1,
+            18
+          ],
+          "explanation": "`UnexpectedCallError` subclasses `BaseException`, not `Exception`, on purpose: the pipeline's escalate-anything safety net catches `Exception`, so a normal error from a fake would be swallowed and the test could pass. A `BaseException` escapes and fails the test.",
+          "tourOrder": 13
+        },
+        {
+          "title": "ScriptedLLM",
+          "lineRange": [
+            21,
+            51
+          ],
+          "explanation": "Returns scripted entries in order and records every request. An entry can be a content string or an exception to raise, so one fake covers success, malformed JSON and transient failures. Token counts and model are configurable, so cost figures in traces are predictable.",
+          "tourOrder": 13
+        },
+        {
+          "title": "Step-keyed and exploding LLMs",
+          "lineRange": [
+            54,
+            85
+          ],
+          "explanation": "`ReplyByStepLLM` answers by the request's step (via `step_of`) regardless of order, which suits routing tests where calls go to different clients. `ExplodingLLM` and `ExplodingPropertyData` raise `UnexpectedCallError` to prove a route or lookup is never used; these support the `# raises if` test convention.",
+          "tourOrder": 13
+        },
+        {
+          "title": "FakeClock, sink and sleeper",
+          "lineRange": [
+            88,
+            126
+          ],
+          "explanation": "`FakeClock` returns a fixed wall time and a monotonic reading that advances `tick_ms` per call, so every traced span lasts exactly 250 ms. `InMemoryTraceSink` collects events in a list, and `RecordingSleeper` records backoff waits instead of sleeping, so retry tests run instantly.",
+          "tourOrder": 13
+        },
+        {
+          "title": "Failure-path doubles",
+          "lineRange": [
+            129,
+            162
+          ],
+          "explanation": "`ForbiddenStepLLM` delegates but fails if a given step calls the model. `FlakyCreditBureau` raises `TransientError` for its first N lookups and counts calls, to exercise retries on data sources. `BrokenLLM` raises a `KeyError`, simulating an unclassified bug for the safety net to escalate.",
+          "tourOrder": 13
+        }
+      ]
+    },
+    "tests/integration/test_full_pipeline.py": {
+      "overview": "Integration tests that drive all four agents through the real orchestrator and tracer, scripting only the model with `ScriptedLLM`. They check the outcome, the trace wiring between agents, PII masking, required trace fields, escalation of a policy-breaking recommendation, and absence of context bleed between consecutive cases sharing one client.",
+      "sections": [
+        {
+          "title": "Imports and helpers",
+          "lineRange": [
+            1,
+            43
+          ],
+          "explanation": "Imports fakes and sample replies, and real mock data sources, orchestrator and tracer. `_deps` assembles `PipelineDeps` with a `RecordingSleeper`, and `_tracer` builds a `Tracer` on an in-memory sink and `FakeClock`. `POLICY_BREAKING_DENIAL` is a deny decision for a low-risk score, which the policy guard should reject.",
+          "tourOrder": 13
+        },
+        {
+          "title": "Module-level runs",
+          "lineRange": [
+            46,
+            72
+          ],
+          "explanation": "Pipelines run once at import time and tests assert on the results, keeping each test to a single assertion with no setup branching. The failing run feeds three policy-breaking denials so the recommendation step exhausts retries. The context-bleed setup runs two different applicants through one shared `ScriptedLLM` and captures the second case's prompts from `requests[4:]`.",
+          "tourOrder": 13
+        },
+        {
+          "title": "Outcome tests",
+          "lineRange": [
+            75,
+            85
+          ],
+          "explanation": "Checks the case ends in `APPROVE`, carries the application ID, and has no escalation on the happy path.",
+          "tourOrder": 13
+        },
+        {
+          "title": "Wiring and trace tests",
+          "lineRange": [
+            88,
+            125
+          ],
+          "explanation": "Checks four spans appear in pipeline order and that each span's input names the previous agent as `source`, proving real handoffs. It also checks the recommendation input contains the enriched case, its conflicts and the 0.15 risk score. The raw national ID must not appear in any serialized event, and every event must have the required fields; parametrize `ids` are built from agent, status and index.",
+          "tourOrder": 13
+        },
+        {
+          "title": "Escalation tests",
+          "lineRange": [
+            128,
+            138
+          ],
+          "explanation": "A recommendation that keeps breaking policy must end with an `ESCALATED` trace event and a `REFER_TO_HUMAN` result. The second test runs its own pipeline in Arrange-Act-Assert form.",
+          "tourOrder": 13
+        },
+        {
+          "title": "Context bleed tests",
+          "lineRange": [
+            141,
+            155
+          ],
+          "explanation": "Checks the second result is for APP-002 and that neither its trace nor its prompts contain the first case's ID, national ID digits or applicant name. This guards against state leaking between cases through the shared client.",
+          "tourOrder": 13
+        }
+      ]
+    },
+    "tests/samples.py": {
+      "overview": "Known fixture data shared by agent and pipeline tests: one low-risk home applicant (APP-001) expressed at every handoff stage, plus scripted model replies consistent with the default mock sources. A second applicant supports context-bleed tests. Keeping fixtures in one module means unit and integration tests agree on the same case.",
+      "sections": [
+        {
+          "title": "Domain fixtures",
+          "lineRange": [
+            1,
+            50
+          ],
+          "explanation": "Builds typed domain objects for each stage: `ApplicantProfile` with one declared claim, a credit report, claims history matching that claim, a property report, an `EnrichedCase` with no conflicts and a `RiskAssessment` at 0.15. `MASKED_NATIONAL_ID` gives tests the expected masked form.",
+          "tourOrder": 13
+        },
+        {
+          "title": "Scripted model replies",
+          "lineRange": [
+            52,
+            93
+          ],
+          "explanation": "`RAW_APPLICATION` is the free-text input, and the JSON replies (`INTAKE_REPLY`, `ENRICHMENT_REPLY`, `RISK_REPLY`, `RECOMMENDATION_REPLY`) are what a scripted LLM returns for each agent. `FULL_PIPELINE_SCRIPT` orders them for one happy-path run through all four agents.",
+          "tourOrder": 13
+        },
+        {
+          "title": "Second applicant",
+          "lineRange": [
+            95,
+            113
+          ],
+          "explanation": "A different application (APP-002 with the borderline mock record's national ID) and its intake reply, used to check that nothing from the first case leaks into the second when both share one client.",
+          "tourOrder": 13
+        }
+      ]
+    },
+    "tests/test_style_guard.py": {
+      "overview": "A meta-test that parses the codebase with `ast` to enforce the project's test and coupling standards so they cannot drift. It checks one assertion per test, no branching in test bodies, `ids=` on every parametrize, and that core packages never import edges or the vendor SDK. Violations fail CI like any other test.",
+      "sections": [
+        {
+          "title": "Rules and file sets",
+          "lineRange": [
+            1,
+            28
+          ],
+          "explanation": "The docstring lists the rules. `TEST_FILES` collects every `test_*.py`, `CORE_FILES` collects `domain`, `agents` and `pipeline` sources, and `FORBIDDEN_IN_CORE` names `underwriting.adapters`, `underwriting.cli` and `anthropic`. This turns the hexagonal boundary into an executable check.",
+          "tourOrder": 13
+        },
+        {
+          "title": "Assertion counting",
+          "lineRange": [
+            31,
+            75
+          ],
+          "explanation": "Finds `test_` functions and counts `assert` statements plus `pytest.raises` `with` blocks. Tests proving something is never called have zero asserts and are allowed if they carry a `# raises if` comment; because `ast` drops comments, this check reads the raw source lines of the function.",
+          "tourOrder": 13
+        },
+        {
+          "title": "Branching and parametrize checks",
+          "lineRange": [
+            78,
+            104
+          ],
+          "explanation": "Flags any `if`, `for`, `while`, `try` or `async for` node inside a test, and any `parametrize` decorator without an `ids` keyword. Named ids keep test reports readable.",
+          "tourOrder": 13
+        },
+        {
+          "title": "Import boundary check",
+          "lineRange": [
+            107,
+            115
+          ],
+          "explanation": "Walks `Import` and `ImportFrom` nodes and reports any module name starting with a forbidden prefix, so core code cannot depend on adapters, the CLI or the Anthropic SDK.",
+          "tourOrder": 13
+        },
+        {
+          "title": "Parametrized guard tests",
+          "lineRange": [
+            118,
+            137
+          ],
+          "explanation": "Each rule becomes a test parametrized over files with `ids=_file_id`, so a failure names the offending file. Each test itself follows the one-assertion rule it enforces.",
+          "tourOrder": 13
+        }
+      ]
+    },
+    ".githooks/pre-commit": {
+      "overview": "A small Git pre-commit hook that refuses direct commits on `main`, so every change goes through a feature branch and a pull request. It is opt-in per clone via `git config core.hooksPath .githooks` and complements the CI workflow's checks.",
+      "sections": [
+        {
+          "title": "Branch check",
+          "lineRange": [
+            1,
+            9
+          ],
+          "explanation": "Reads the current branch with `git symbolic-ref --short HEAD`, silencing errors for a detached HEAD, where the result is empty and the commit is allowed. On `main` it prints guidance to stderr, suggesting a `<milestone>-<topic>` branch name, and exits 1 to abort the commit.",
+          "tourOrder": 14
+        }
+      ]
+    },
+    ".github/workflows/ci.yml": {
+      "overview": "GitHub Actions workflow that enforces the project's quality gates on every push and on pull requests to main. A single `quality` job runs on a Python 3.12 / 3.14 matrix and executes format check, lint, strict type checking, the non-slow test suite with a 90% coverage floor, and a dependency audit. It is the automated counterpart to the checks listed in the README and, together with the pre-commit hook, is the subject of the 'CI and Workflow Guards' tour step.",
+      "sections": [
+        {
+          "title": "Triggers, permissions, concurrency",
+          "lineRange": [
+            1,
+            14
+          ],
+          "explanation": "`on` runs the workflow on pushes to any branch (`\"**\"`) and on pull requests targeting `main`. `permissions: contents: read` gives the job's `GITHUB_TOKEN` least-privilege access, since the job only needs to check out code. The `concurrency` group is keyed on `github.ref` with `cancel-in-progress: true`, so a newer push to the same branch cancels the older run instead of queuing duplicate work.",
+          "tourOrder": 14
+        },
+        {
+          "title": "Job definition and matrix",
+          "lineRange": [
+            16,
+            25
+          ],
+          "explanation": "The single `quality` job runs on `ubuntu-latest` with a 10-minute timeout that guards against hung tests. The matrix covers Python 3.12, the minimum supported version declared in pyproject, and 3.14, which development uses, so both ends of the support range are tested. `fail-fast: false` lets both matrix legs finish even if one fails, so version-specific failures stay visible.",
+          "tourOrder": 14
+        },
+        {
+          "title": "Checkout, Python setup, install",
+          "lineRange": [
+            26,
+            35
+          ],
+          "explanation": "Steps check out the repo and install the matrix Python with pip caching enabled to speed up repeat runs. The package is installed in editable mode with the `dev` extra (`pip install -e \".[dev]\"`), which pulls in ruff, mypy, pytest, coverage and pip-audit from the project's own dependency declaration rather than pinning tools in the workflow.",
+          "tourOrder": 14
+        },
+        {
+          "title": "Ordered quality gates",
+          "lineRange": [
+            37,
+            51
+          ],
+          "explanation": "Checks are ordered fast to slow, as the comment says, so the cheapest failure is reported first: `ruff format --check`, `ruff check`, then `mypy --strict src tests`, which type-checks the tests as well as the source. Pytest runs with `-m \"not slow\"` to exclude tests that make paid API calls, measures coverage of the `underwriting` package, and fails the build below 90% (`--cov-fail-under=90`); `-rs` prints skip reasons. Last, `pip-audit --skip-editable` scans installed dependencies for known vulnerabilities and skips the locally installed project itself.",
+          "tourOrder": 14
+        }
+      ]
+    },
+    "src/underwriting/adapters/system_clock.py": {
+      "overview": "Real Clock adapter providing wall-clock UTC time and a monotonic millisecond counter.",
+      "sections": []
+    },
+    "src/underwriting/adapters/system_sleeper.py": {
+      "overview": "Real Sleeper adapter that blocks the thread with time.sleep, injected so retry backoff is testable.",
+      "sections": []
+    },
+    "src/underwriting/observability/trace_render.py": {
+      "overview": "Renders a sequence of trace events as a console table with per-attempt input/output details and totals for duration, tokens and cost.",
+      "sections": []
+    },
+    "tests/integration/test_failure_sources.py": {
+      "overview": "Integration tests for failures that originate outside the fault injector (real Anthropic SDK timeouts, a credit bureau timing out, unclassified exceptions, missing property records), asserting every case ends referred to a human rather than raising.",
+      "sections": []
+    },
+    "tests/integration/test_intake_to_enrichment.py": {
+      "overview": "Integration tests connecting intake and enrichment agents through the orchestrator with mock data sources, verifying per-agent spans, shared trace IDs, masked national IDs and retry/escalation of failing enrichment.",
+      "sections": []
+    },
+    "tests/integration/test_model_routing.py": {
+      "overview": "Integration tests for mixed per-agent model routing through the real orchestrator, tracer and fault injection, checking that each span records and is priced on its planned model.",
+      "sections": []
+    },
+    "tests/integration/test_retry_and_escalation.py": {
+      "overview": "Integration tests for retry-then-escalate behaviour via FaultInjectingLLM: recovered cases trace retries and backoff waits, exhausted steps escalate to a human with no recommendation, and permanent errors escalate after one attempt.",
+      "sections": []
+    },
+    "tests/unit/adapters/test_fault_injection.py": {
+      "overview": "Unit tests for FaultInjectingLLM: the first N calls for a chosen step raise a simulated transient timeout, later calls and other steps reach the real model, and unknown steps are rejected.",
+      "sections": []
+    },
+    "tests/unit/adapters/test_model_router.py": {
+      "overview": "Unit tests for per-agent model routing: the router sends each step's request only to that step's client, rejects missing or unknown steps, and builds one client per distinct model in a mixed plan.",
+      "sections": []
+    },
+    "tests/unit/agents/test_enrichment.py": {
+      "overview": "Unit tests for the enrichment agent with in-memory records and a scripted model: attaches credit, claims and property reports, masks national IDs in prompts, handles missing postcodes per coverage type, and maps malformed output to transient errors.",
+      "sections": []
+    },
+    "tests/unit/agents/test_intake.py": {
+      "overview": "Unit tests for the intake agent: parses a known application, trusts form fields over model output for IDs and coverage type, sends text and form fields to the LLM, and raises transient or permanent errors for bad or incomplete replies.",
+      "sections": []
+    },
+    "tests/unit/agents/test_recommendation.py": {
+      "overview": "Unit tests for the recommendation agent and its policy guard: decisions must fit the allowed band for the risk score, referrals are always allowed, out-of-band decisions raise policy violations retried as transient errors, and PII is masked.",
+      "sections": []
+    },
+    "tests/unit/agents/test_risk_scoring.py": {
+      "overview": "Unit tests for the risk scoring agent: returns model score, factors and rationale, accepts boundary scores, masks the national ID, forwards enrichment notes and rejects out-of-range or malformed output.",
+      "sections": []
+    },
+    "tests/unit/observability/test_summaries.py": {
+      "overview": "Unit tests for trace summary helpers, ensuring summaries of applications, profiles, enriched cases, assessments and results carry handoff facts while masking or omitting personal data.",
+      "sections": []
+    },
+    "tests/unit/observability/test_tracer.py": {
+      "overview": "Unit tests for the Tracer: one complete event per agent attempt with tokens, cost, model, prompt version and IDs; failure, retry, escalation and backoff events with correct status, attribution and sink emission.",
+      "sections": []
+    },
+    "tests/unit/observability/test_usage.py": {
+      "overview": "Unit tests for UsageRecorder, which wraps an LLM client and records each request and response even when the call fails.",
+      "sections": []
+    },
+    "tests/unit/pipeline/test_retry.py": {
+      "overview": "Unit tests for call_with_retry and RetryPolicy: transient failures retried with doubling backoff up to the limit then escalated, permanent and unclassified errors escalated after one attempt, and policy validation.",
+      "sections": []
+    },
+    "tests/unit/prompts/test_untrusted_input.py": {
+      "overview": "Prompt-injection tests asserting every agent prompt wraps applicant text and model output in tags that hostile input cannot close early, and that system prompts declare tagged text as data.",
+      "sections": []
+    },
+    "tests/unit/test_cli.py": {
+      "overview": "Unit tests for the CLI wiring with scripted models: intake, enrichment and full-pipeline runs, exit codes, JSONL traces and trace tables, fault-injection flags, cost reports, model routing overrides, routing comparison and request timeout flags.",
+      "sections": []
+    },
+    "src/underwriting/observability/masking.py": {
+      "overview": "Masks identifiers to their last four characters, keeping separators, before they reach output, traces or logs.",
+      "sections": []
+    },
+    "tests/eval/grader.py": {
+      "overview": "Model-graded yes/no checker for eval assertions: asks an LLM whether given agent text actually says a fact, so evals assert meaning rather than wording.",
+      "sections": []
+    },
+    "tests/unit/test_eval_grader.py": {
+      "overview": "Unit tests for the eval grader's plumbing against a scripted fake LLM: verdict parsing, question forwarding, bullet formatting and prompt version.",
+      "sections": []
+    },
+    "data/applications/app_002_high_risk.json": {
+      "overview": "APP-002 high-risk mock home insurance application (New Orleans LA, 1955 timber-frame house, $380,000 cover) expected to be denied. Holds free-text submission plus form fields (synthetic national ID, coverage type, email).",
+      "sections": []
+    },
+    "src/underwriting/__init__.py": {
+      "overview": "Top-level package marker for the multi-agent insurance underwriting pipeline; contains only a docstring.",
+      "sections": []
+    },
+    "src/underwriting/adapters/__init__.py": {
+      "overview": "Package marker for the edge adapters layer, the only place vendor SDKs and real I/O are allowed.",
+      "sections": []
+    },
+    "src/underwriting/agents/__init__.py": {
+      "overview": "Package marker for the four agents, each a function taking a typed message in and returning a typed message with the LLM injected.",
+      "sections": []
+    },
+    "src/underwriting/domain/__init__.py": {
+      "overview": "Package marker for the domain layer of typed messages passed between agents, free of I/O and vendor imports.",
+      "sections": []
+    },
+    "src/underwriting/observability/__init__.py": {
+      "overview": "Package marker for the observability layer covering cost, usage recording, masking and tracing.",
+      "sections": []
+    },
+    "src/underwriting/pipeline/__init__.py": {
+      "overview": "Package marker for the orchestration layer that runs the agents in a fixed order and traces every call.",
+      "sections": []
+    },
+    "src/underwriting/reporting/__init__.py": {
+      "overview": "Package marker for the reporting layer that computes cost and latency figures from trace files.",
+      "sections": []
+    },
+    "tests/eval/test_real_intake.py": {
+      "overview": "Live evaluation tests that run the real intake agent against a sample application via the configured Claude model and check extracted name, sum insured, claims, date of birth, postcode and national ID.",
+      "sections": []
+    },
+    "tests/unit/adapters/test_anthropic_llm.py": {
+      "overview": "Unit tests for the Anthropic LLM adapter covering request construction (schema, effort, max tokens), response parsing, and classification of every SDK error into transient or permanent errors, including real SDK HTTP-status and timeout paths.",
+      "sections": []
+    },
+    "tests/unit/adapters/test_jsonl_trace_sink.py": {
+      "overview": "Unit tests for the JSONL trace sink verifying per-case file naming, directory creation, round-trip parsing, append semantics, and rejection of path-escaping case IDs.",
+      "sections": []
+    },
+    "tests/unit/adapters/test_mock_sources.py": {
+      "overview": "Unit tests for the mock credit bureau, claims history and property data sources, including unknown-applicant errors that must not leak national IDs.",
+      "sections": []
+    },
+    "tests/unit/adapters/test_system_clock.py": {
+      "overview": "Unit tests checking the system clock returns UTC time and a non-decreasing monotonic value.",
+      "sections": []
+    },
+    "tests/unit/adapters/test_system_sleeper.py": {
+      "overview": "Unit test checking the system sleeper waits at least the requested duration.",
+      "sections": []
+    },
+    "tests/unit/agents/test_output.py": {
+      "overview": "Unit tests for agent output helpers that parse JSON objects and validate them into Pydantic models, raising transient errors that name failing fields without echoing input values.",
+      "sections": []
+    },
+    "tests/unit/data/test_sample_applications.py": {
+      "overview": "Data consistency tests ensuring the three sample applications match their file numbers and have matching credit, claims and property records in the mock sources.",
+      "sections": []
+    },
+    "tests/unit/domain/test_models.py": {
+      "overview": "Unit tests for domain message models covering immutability, forbidden extra fields, length and range limits, safe case-ID format, and CaseResult outcome/escalation invariants.",
+      "sections": []
+    },
+    "tests/unit/domain/test_policy.py": {
+      "overview": "Parametrized unit test for the underwriting policy mapping risk score bands to allowed decisions.",
+      "sections": []
+    },
+    "tests/unit/observability/test_masking.py": {
+      "overview": "Unit test verifying identifier masking keeps only the last four characters.",
+      "sections": []
+    },
+    "tests/unit/observability/test_pricing.py": {
+      "overview": "Unit tests for per-call USD cost calculation against published model rates, injected price tables, suffixed model IDs and unpriced models.",
+      "sections": []
+    },
+    "tests/unit/observability/test_trace_event.py": {
+      "overview": "Unit tests for the TraceEvent and TokenUsage models covering JSON round-trip, required fields, status validation and token total consistency.",
+      "sections": []
+    },
+    "tests/unit/observability/test_trace_render.py": {
+      "overview": "Unit tests for human-readable trace rendering, including failed spans and empty traces.",
+      "sections": []
+    },
+    "tests/unit/reporting/test_cost_report.py": {
+      "overview": "Unit tests for the cost and latency report: nearest-rank p95, per-agent and per-case statistics, Haiku repricing, real-time and batch suitability verdicts, monthly projections, rendering and JSONL loading.",
+      "sections": []
+    },
+    "tests/unit/reporting/test_routing_comparison.py": {
+      "overview": "Unit tests for routing-configuration comparison: latest trace per case, per-configuration cost/latency/model/decision summaries, decision agreement, cost change and rendered comparison report.",
+      "sections": []
+    },
+    "tests/unit/test_model_routing.py": {
+      "overview": "Unit tests for resolving the step-to-model routing plan from a default model, presets and overrides, including validation errors and pipeline-order description.",
+      "sections": []
+    },
+    "tests/unit/test_ports.py": {
+      "overview": "Unit tests pinning the shape of provider-neutral port dataclasses LLMRequest and LLMResponse (defaults, immutability, token counts).",
+      "sections": []
+    },
+    "tests/unit/test_steps.py": {
+      "overview": "Unit tests for pipeline step names and step_of, which derives the step from a request's prompt version suffix.",
+      "sections": []
+    }
+  }
+}

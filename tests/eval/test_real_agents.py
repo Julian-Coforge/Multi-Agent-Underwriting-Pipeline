@@ -6,7 +6,9 @@ one: each undeclared claim is reported as undeclared, the score lands in the rig
 policy band, and the decision and its rationale match the case (refer included).
 Free-text outputs are checked for what they mean, by a grader model answering one
 yes/no question (``tests/eval/grader.py``), never by looking for a word. Negative
-controls prove the grader rejects text that has the right words but the wrong meaning.
+controls prove the grader rejects text that has the right words but the wrong meaning;
+positive controls prove it accepts the right meaning in other words, so a grader that
+always says "no" cannot pass.
 Deselected by default and in CI. Run locally with:
     pytest -m slow -rs tests/eval
 """
@@ -86,6 +88,10 @@ BORDERLINE_PROFILE = ApplicantProfile(
 UNDECLARED_CLAIM_YEARS = (2019, 2021, 2023)  # the high-risk applicant's mock claims
 
 IN_FLOOD_ZONE = "Do these notes state that the property IS in a flood zone?"
+FLOOD_RAISES_RISK = (
+    "Does any of these risk factors say that the property's flood-zone location or "
+    "flood exposure raises the risk?"
+)
 
 
 def _undeclared(year: int) -> str:
@@ -240,10 +246,9 @@ def test_real_risk_scoring_agent_scores_borderline_applicant_in_refer_band(
 
 
 def test_real_risk_scoring_agent_names_flood_risk_for_flood_zone_applicant(
-    high_assessment: RiskAssessment,
+    high_assessment: RiskAssessment, grader: LLMClient
 ) -> None:
-    # risk_factors are labels for what raised the score, so a flood label is a flood risk.
-    assert any("flood" in factor for factor in high_assessment.risk_factors) is True
+    assert text_says(grader, FLOOD_RAISES_RISK, high_assessment.risk_factors) is True
 
 
 # ---------- recommendation ----------
@@ -301,3 +306,35 @@ def test_grader_rejects_rationale_arguing_for_another_decision(grader: LLMClient
     rationale = "Risk score is 0.95, well above the 0.7 threshold, so the case should be denied."
 
     assert text_says(grader, _rationale_supports(Decision.APPROVE, 0.95), rationale) is False
+
+
+def test_grader_rejects_factors_that_deny_flood_risk(grader: LLMClient) -> None:
+    factors = ("Credit band E", "Three undeclared claims", "Not in a flood zone")
+
+    assert text_says(grader, FLOOD_RAISES_RISK, factors) is False
+
+
+# ---------- positive controls: right meaning, other words ----------
+# A grader that always answers "no" passes every negative control; these catch it.
+def test_grader_accepts_note_placing_property_on_a_floodplain(grader: LLMClient) -> None:
+    notes = ("The home lies on a mapped floodplain (in_flood_zone: true).",)
+
+    assert text_says(grader, IN_FLOOD_ZONE, notes) is True
+
+
+def test_grader_accepts_conflict_naming_a_claim_left_off_the_form(grader: LLMClient) -> None:
+    conflicts = ("Records show a 2019 water-damage claim that the applicant left off the form.",)
+
+    assert text_says(grader, _undeclared(2019), conflicts) is True
+
+
+def test_grader_accepts_rationale_for_approval_in_other_words(grader: LLMClient) -> None:
+    rationale = "With a risk score of 0.12, well under the 0.4 threshold, the cover can be granted."
+
+    assert text_says(grader, _rationale_supports(Decision.APPROVE, 0.12), rationale) is True
+
+
+def test_grader_accepts_factor_naming_floodplain_exposure(grader: LLMClient) -> None:
+    factors = ("Credit band E", "Home on a mapped floodplain")
+
+    assert text_says(grader, FLOOD_RAISES_RISK, factors) is True
