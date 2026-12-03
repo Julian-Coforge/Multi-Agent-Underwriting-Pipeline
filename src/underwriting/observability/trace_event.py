@@ -59,6 +59,9 @@ class TraceEvent(BaseModel):
     tokens: TokenUsage
     cost_usd: float = Field(ge=0)
     model: str | None
+    # The planned model that failed before ``model`` answered, and its error (M13).
+    # Defaults to None so traces written before M13 still load.
+    fallback_from: str | None = None
     prompt_version: str | None
     error: str | None
     timestamp: datetime

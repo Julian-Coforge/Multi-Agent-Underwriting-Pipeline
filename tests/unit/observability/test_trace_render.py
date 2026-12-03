@@ -66,3 +66,25 @@ def test_render_trace_failed_span_has_no_output_line() -> None:
 
 def test_render_trace_without_events_says_so() -> None:
     assert render_trace([]) == "(no trace events)"
+
+
+# ---------- fallback (M13) ----------
+FELL_BACK = OK.model_copy(
+    update={
+        "model": "claude-haiku-5-5",
+        "fallback_from": "claude-opus-5-5 failed: TransientError: APITimeoutError",
+    }
+)
+
+
+def test_render_trace_shows_fallback_reason_and_answering_model() -> None:
+    expected = (
+        "fallback: claude-opus-5-5 failed: TransientError: APITimeoutError; "
+        "answered by claude-haiku-5-5"
+    )
+
+    assert expected in render_trace([FELL_BACK])
+
+
+def test_render_trace_without_fallback_has_no_fallback_line() -> None:
+    assert "fallback:" not in RENDERED

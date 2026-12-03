@@ -9,7 +9,7 @@ from tests.fakes import FakeClock, InMemoryTraceSink, ScriptedLLM
 from underwriting.domain.errors import PermanentError, TransientError, UnderwritingError
 from underwriting.observability.trace_event import TraceEvent, TraceStatus
 from underwriting.observability.tracer import Tracer
-from underwriting.ports import LLMClient, LLMRequest
+from underwriting.ports import LLMClient, LLMRequest, LLMResponse
 
 REQUEST = LLMRequest(system="s", user="u", output_schema={}, prompt_version="demo_v1")
 
@@ -270,3 +270,44 @@ def test_backoff_event_is_emitted_to_sink() -> None:
     _tracer(sink).record_backoff("intake", 1, 0.5)
 
     assert len(sink.events) == 1
+
+
+# ---------- model fallback (M13) ----------
+FALLBACK_REASON = "claude-opus-5-5 failed: TransientError: APITimeoutError"
+
+
+class _FellBackLLM:
+    """Answers like a fallback model that stepped in for a failed planned model."""
+
+    def complete(self, request: LLMRequest) -> LLMResponse:
+        return LLMResponse(
+            content="{}",
+            input_tokens=700,
+            output_tokens=200,
+            model="claude-haiku-5-5",
+            fallback_from=FALLBACK_REASON,
+        )
+
+
+def test_span_records_fallback_reason() -> None:
+    tracer = _tracer()
+    _span(tracer, _FellBackLLM())
+
+    assert tracer.events[0].fallback_from == FALLBACK_REASON
+
+
+def test_span_records_the_fallback_model_as_the_model() -> None:
+    tracer = _tracer()
+    _span(tracer, _FellBackLLM())
+
+    assert tracer.events[0].model == "claude-haiku-5-5"
+
+
+def test_span_without_fallback_records_no_fallback_reason() -> None:
+    assert _ok_event().fallback_from is None
+
+
+def test_failed_span_without_response_records_no_fallback_reason() -> None:
+    event = _failed_event(ScriptedLLM([TransientError("timeout")]), _call_once)
+
+    assert event.fallback_from is None

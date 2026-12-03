@@ -168,6 +168,7 @@ class Tracer:
                 6,
             ),
             model=responses[-1].model if responses else None,
+            fallback_from=responses[-1].fallback_from if responses else None,
             prompt_version=requests[-1].prompt_version if requests else None,
             error=error,
             timestamp=span.started_at,

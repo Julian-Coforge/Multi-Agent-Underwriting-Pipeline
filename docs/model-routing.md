@@ -80,6 +80,18 @@ Mixed routing is a **candidate, pending a labelled evaluation**. It is not ready
 
 All-Haiku is not a candidate on this evidence: the borderline case scored 0.45 against Opus's 0.50, closer to the approve threshold. That drift is a warning, not a measurement. Opus's own run-to-run variation on the same case was not measured (the final run scored APP-001 at 0.12 where an earlier run scored 0.1), so some or all of the 0.05 could be noise. Repeating each case several times per model would separate the two. The evaluation needed for either is a labelled set of applications that includes cases near the 0.4 and 0.7 thresholds and cases with subtle conflicts between the declared and recorded history.
 
+## Model fallback (M13)
+
+Routing picks one model per agent. `--fallback-model` adds a second model per call: when the planned model fails transiently, the fallback answers in the same attempt, before the retry policy waits and tries again.
+
+```bash
+uw run --show-trace --trace-dir /tmp/uw --fallback-model claude-haiku-5-5 --inject-fault risk_scoring=1 data/applications/app_001_low_risk.json
+```
+
+Opus times out once on risk scoring (an injected fault), Haiku answers, and the case continues with no retry and no backoff. The trace shows `model` as Haiku for that span and a `fallback:` line with the Opus error. Without `--fallback-model` the same run retries, waits 0.5 s and succeeds on attempt 2.
+
+Fallback is off by default. A fallback to a weaker model trades quality for availability on the steps that judge risk and decide, which is the tradeoff routing measured. The policy band check still applies to a fallback's decision, and the trace makes every fallback visible to the human reviewer.
+
 ## Caveats
 
 - Three applications is a small sample. The figures show the order of magnitude only.
