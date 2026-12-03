@@ -170,10 +170,11 @@ TransientError naming both errors ──▶ retry policy (next attempt starts wi
 PermanentError from the planned model: raised unchanged, no fallback (any model would fail)
 ```
 
-- Off by default. `uw run --fallback-model MODEL` turns it on for every agent; a step already planned on MODEL gets no wrapper.
+- Off by default. `uw run --fallback-model MODEL` turns it on for **intake and enrichment only** (`FALLBACK_STEPS`); a step already planned on MODEL gets no wrapper.
+- **Risk scoring and recommendation never fall back.** They make the judgement, and the routing comparison (`docs/model-routing.md`) found Haiku not trusted there: it scored the borderline case 0.45 against Opus's 0.50, next to the 0.4 band edge. A transient failure on a judgement step is retried on the planned model and then referred to a human, as before.
 - It sits inside one attempt, below the retry policy: a fallback that succeeds costs no retry and no backoff. Malformed output is still retried, not sent to the fallback, because validation happens in the agent after the model call returns.
 - The trace event's `model` is the model that answered, and `fallback_from` says which model failed first and why. `uw run --show-trace` prints it as a `fallback:` line under the span. The span is priced on the model that answered; the failed planned call is recorded as 0 tokens, so under real timeouts its cost is a lower bound, as for retries.
-- With a fallback set, `--inject-fault` faults only the planned model, so the demo shows the fallback stepping in: `uw run --show-trace --fallback-model claude-haiku-5-5 --inject-fault risk_scoring=1 <file>`. Without a fallback, faults behave as in M7.
+- With a fallback set, `--inject-fault` faults only the planned model, so the demo shows the fallback stepping in: `uw run --show-trace --fallback-model claude-haiku-5-5 --inject-fault enrichment=1 <file>`. A fault on risk scoring or recommendation still shows retry then escalate. Without a fallback, faults behave as in M7.
 - `--request-timeout` applies to both models, so `--request-timeout 0.001` with a fallback still escalates: the fallback times out too.
 
 ---
@@ -237,7 +238,7 @@ There is one file per agent: `intake.py`, `enrichment.py`, `risk_scoring.py`, `r
 |---|---|
 | `anthropic_llm.py` | `AnthropicLLM(client, model, effort="low")`. Its `complete()` calls `messages.create` with a JSON-schema output format and maps SDK exceptions to `TransientError` or `PermanentError`. The SDK's own retries are off (`max_retries=0`) so that our retry layer sees and traces every attempt. |
 | `fault_injection.py` | `FaultInjectingLLM(inner, {step: n})` fails the first n calls for a step with a `TransientError` ("injected fault: simulated timeout"), before any request is sent. The step comes from `steps.step_of`. It wraps the model router, so faults and routing combine. Used by `--inject-fault` and the M7 tests. |
-| `fallback_llm.py` | `FallbackLLM(primary, primary_model, fallback)` (M13): on a `TransientError` from the planned model, sends the same request to the fallback model in the same attempt and returns its response with `fallback_from` set. A `PermanentError` or an unclassified exception from the planned model is raised unchanged; if the fallback also fails transiently, a `TransientError` naming both goes to the retry policy. `with_fallback(primary_for_model, fallback_for_model, fallback_model)` wraps a per-model client factory for `routed_llm`; the fallback model itself is left unwrapped. |
+| `fallback_llm.py` | `FallbackLLM(primary, primary_model, fallback)` (M13): on a `TransientError` from the planned model, sends the same request to the fallback model in the same attempt and returns its response with `fallback_from` set. A `PermanentError` or an unclassified exception from the planned model is raised unchanged; if the fallback also fails transiently, a `TransientError` naming both goes to the retry policy. `fallback_clients_by_step(plan, primary_for_model, fallback_for_model, fallback_model)` returns the client for each step, for `ModelRoutingLLM`: only `FALLBACK_STEPS` (intake, enrichment) are wrapped, and a step already planned on the fallback model is left unwrapped. |
 | `model_router.py` | `ModelRoutingLLM({step: client})` is one `LLMClient` that forwards each request to the client for its step (M9). It requires a client for every step. `routed_llm(plan, client_for_model)` builds it from a step-to-model plan with one client per distinct model, so an all-Opus plan opens one connection. Agents and the orchestrator are unchanged; the trace records the model that actually answered each span. |
 | `system_sleeper.py` | `SystemSleeper`: the real wait between retries (`time.sleep`). |
 | `jsonl_trace_sink.py` | `JsonlTraceSink(directory)`. `emit(event)` appends one JSON line to `<directory>/<case_id>.jsonl`; `path_for(case_id)` gives that path, and raises `ValueError` if it would resolve outside the directory (M12). It is append-only: re-running a case adds a new trace with a new `trace_id`. |
@@ -268,7 +269,7 @@ There is one file per agent: `intake.py`, `enrichment.py`, `risk_scoring.py`, `r
 | Function | Purpose |
 |---|---|
 | `main(argv, llm_factory, out, clock, new_trace_id, sleeper, default_model)` | Parses `uw run [--step {intake,enrichment,all}] [--show-trace] [--trace-dir DIR] [--inject-fault STEP=N] [--routing {all-opus,all-haiku,mixed}] [--model STEP=MODEL] [--request-timeout SECONDS] [--fallback-model MODEL] <file>`, `uw report [DIR]` and `uw compare DIR DIR [DIR ...]`. Since M9, `llm_factory(model)` builds a client for one model ID, and `main` wraps one per distinct model in the router; `default_model()` gives the model for steps the routing does not set. The default step is `all`. Wires the real adapters (Anthropic, mock sources, JSONL sink, system clock). Returns exit code 0 (OK, including an escalated case), 2 (permanent failure) or 3 (transient failure). |
-| `build_pipeline_llm(plan, client_for_model, fallback_model, faults)` | Wires routing, the optional fallback (M13) and optional fault injection into one `LLMClient`. Without a fallback, faults wrap the routed client (M7 behaviour); with one, they wrap only the planned model, so the fallback can step in. |
+| `build_pipeline_llm(plan, client_for_model, fallback_model, faults)` | Wires routing, the optional fallback (M13) and optional fault injection into one `LLMClient`. Without a fallback, faults wrap the routed client (M7 behaviour); with one, they wrap only the planned model, so the fallback can step in on intake or enrichment. |
 | `load_application(path)` | Reads an application JSON file into a `RawApplication`. |
 | `run_intake(application, llm, out)` | Runs intake, then prints the profile (ID masked), tokens and cost. |
 | `run_report(traces_dir, out)` | `uw report [DIR]`: prints the cost and latency report for every trace in the folder (default `traces/`). |
@@ -323,8 +324,8 @@ uw run --routing mixed     --trace-dir traces/routing/mixed     data/application
 uw run --routing all-haiku --trace-dir traces/routing/all-haiku data/applications/app_001_low_risk.json
 uw compare traces/routing/all-opus traces/routing/mixed traces/routing/all-haiku
 
-# M13: model fallback (Opus times out once on risk scoring, Haiku answers in the same attempt)
-uw run --show-trace --trace-dir /tmp/uw --fallback-model claude-haiku-5-5 --inject-fault risk_scoring=1 data/applications/app_001_low_risk.json
+# M13: model fallback (Opus times out once on enrichment, Haiku answers in the same attempt)
+uw run --show-trace --trace-dir /tmp/uw --fallback-model claude-haiku-5-5 --inject-fault enrichment=1 data/applications/app_001_low_risk.json
 ```
 
 ---
@@ -333,11 +334,13 @@ uw run --show-trace --trace-dir /tmp/uw --fallback-model claude-haiku-5-5 --inje
 
 ### M13: model fallback
 
-- **New `adapters/fallback_llm.py`.** `FallbackLLM` sends a request to a second model when the planned one fails transiently (timeout, rate limit, overload, server error), within the same attempt. Permanent failures and bugs are not absorbed. If both models fail, the retry policy takes over as before. `with_fallback` plugs it into model routing per model.
+- **New `adapters/fallback_llm.py`.** `FallbackLLM` sends a request to a second model when the planned one fails transiently (timeout, rate limit, overload, server error), within the same attempt. Permanent failures and bugs are not absorbed. If both models fail, the retry policy takes over as before. `fallback_clients_by_step` plugs it into model routing, for intake and enrichment only.
 - **CLI:** `uw run --fallback-model MODEL`, off by default so existing runs and traces are unchanged. An unpriced fallback model is a usage error. With a fallback, `--inject-fault` faults only the planned model, to demonstrate the fallback.
 - **Tracing:** `LLMResponse.fallback_from` and `TraceEvent.fallback_from` (optional, so older traces still load) record which model failed and why; `model` is the model that answered. `render_trace` shows a `fallback:` line.
 - **Why fallback is not the default:** in underwriting a silent model swap changes who made the decision. The trace makes every fallback visible, and the policy band check still applies to the fallback's decision.
-- 791 tests (46 more), still 100% coverage. Unit tests in `tests/unit/adapters/test_fallback_llm.py`; integration through the real orchestrator in `tests/integration/test_model_fallback.py`.
+- **Judgement steps never fall back** (after review): risk scoring and recommendation keep retry then escalate, because the routing comparison found Haiku not trusted for judgement. Only intake (identity checked against the form in code) and enrichment fall back.
+- **Eval fixes** (after review): the flood risk-factor eval is now judged by the grader instead of matching the word "flood"; four positive controls (right meaning, other words) join the four negative controls, so a grader that always answers "no" fails. 33 paid evals.
+- 804 tests (59 more), still 100% coverage. Unit tests in `tests/unit/adapters/test_fallback_llm.py`; integration through the real orchestrator in `tests/integration/test_model_fallback.py`.
 
 ### M12: edge-case fixes, high severity (after submission)
 

@@ -82,15 +82,15 @@ All-Haiku is not a candidate on this evidence: the borderline case scored 0.45 a
 
 ## Model fallback (M13)
 
-Routing picks one model per agent. `--fallback-model` adds a second model per call: when the planned model fails transiently, the fallback answers in the same attempt, before the retry policy waits and tries again.
+Routing picks one model per agent. `--fallback-model` adds a second model per call for **intake and enrichment only**: when the planned model fails transiently, the fallback answers in the same attempt, before the retry policy waits and tries again.
 
 ```bash
-uw run --show-trace --trace-dir /tmp/uw --fallback-model claude-haiku-5-5 --inject-fault risk_scoring=1 data/applications/app_001_low_risk.json
+uw run --show-trace --trace-dir /tmp/uw --fallback-model claude-haiku-5-5 --inject-fault enrichment=1 data/applications/app_001_low_risk.json
 ```
 
-Opus times out once on risk scoring (an injected fault), Haiku answers, and the case continues with no retry and no backoff. The trace shows `model` as Haiku for that span and a `fallback:` line with the Opus error. Without `--fallback-model` the same run retries, waits 0.5 s and succeeds on attempt 2.
+Opus times out once on enrichment (an injected fault), Haiku answers, and the case continues with no retry and no backoff. The trace shows `model` as Haiku for that span and a `fallback:` line with the Opus error. Without `--fallback-model` the same run retries, waits 0.5 s and succeeds on attempt 2.
 
-Fallback is off by default. A fallback to a weaker model trades quality for availability on the steps that judge risk and decide, which is the tradeoff routing measured. The policy band check still applies to a fallback's decision, and the trace makes every fallback visible to the human reviewer.
+Fallback is off by default, and risk scoring and recommendation never fall back. The comparison above found Haiku not trusted for the judgement steps (0.45 against 0.50 on the borderline case, next to the 0.4 edge), so letting it score or decide whenever Opus has a transient failure would contradict that finding. A transient failure there is retried on Opus and then referred to a human. Intake and enrichment are the steps the mixed preset already runs on Haiku, so a fallback there trades nothing the comparison did not already accept. The trace makes every fallback visible to the human reviewer.
 
 ## Caveats
 

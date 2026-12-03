@@ -1,0 +1,882 @@
+{
+  "name": "underwriting",
+  "description": "Four-agent insurance underwriting pipeline (intake, enrichment, risk scoring, recommendation) where each agent makes one Claude call and shares state via explicit message passing. Every step is traced, and failed steps are retried and then escalated to a human underwriter.",
+  "languages": [
+    "json",
+    "markdown",
+    "python",
+    "toml",
+    "yaml"
+  ],
+  "frameworks": [
+    "Pydantic",
+    "Pytest",
+    "GitHub Actions"
+  ],
+  "files": [
+    {
+      "path": ".env.example",
+      "language": "config",
+      "sizeLines": 4,
+      "fileCategory": "config"
+    },
+    {
+      "path": ".githooks/pre-commit",
+      "language": "unknown",
+      "sizeLines": 9,
+      "fileCategory": "code"
+    },
+    {
+      "path": ".github/workflows/ci.yml",
+      "language": "yaml",
+      "sizeLines": 51,
+      "fileCategory": "infra"
+    },
+    {
+      "path": "README.md",
+      "language": "markdown",
+      "sizeLines": 75,
+      "fileCategory": "docs"
+    },
+    {
+      "path": "data/applications/app_001_low_risk.json",
+      "language": "json",
+      "sizeLines": 9,
+      "fileCategory": "config"
+    },
+    {
+      "path": "data/applications/app_002_high_risk.json",
+      "language": "json",
+      "sizeLines": 9,
+      "fileCategory": "config"
+    },
+    {
+      "path": "data/applications/app_003_borderline.json",
+      "language": "json",
+      "sizeLines": 9,
+      "fileCategory": "config"
+    },
+    {
+      "path": "docs/ARCHITECTURE.md",
+      "language": "markdown",
+      "sizeLines": 417,
+      "fileCategory": "docs"
+    },
+    {
+      "path": "docs/PLAN.md",
+      "language": "markdown",
+      "sizeLines": 285,
+      "fileCategory": "docs"
+    },
+    {
+      "path": "docs/adr/0001-state-pattern.md",
+      "language": "markdown",
+      "sizeLines": 66,
+      "fileCategory": "docs"
+    },
+    {
+      "path": "docs/cost-latency.md",
+      "language": "markdown",
+      "sizeLines": 89,
+      "fileCategory": "docs"
+    },
+    {
+      "path": "docs/model-routing.md",
+      "language": "markdown",
+      "sizeLines": 89,
+      "fileCategory": "docs"
+    },
+    {
+      "path": "pyproject.toml",
+      "language": "toml",
+      "sizeLines": 81,
+      "fileCategory": "config"
+    },
+    {
+      "path": "src/underwriting/__init__.py",
+      "language": "python",
+      "sizeLines": 1,
+      "fileCategory": "code"
+    },
+    {
+      "path": "src/underwriting/adapters/__init__.py",
+      "language": "python",
+      "sizeLines": 1,
+      "fileCategory": "code"
+    },
+    {
+      "path": "src/underwriting/adapters/anthropic_llm.py",
+      "language": "python",
+      "sizeLines": 94,
+      "fileCategory": "code"
+    },
+    {
+      "path": "src/underwriting/adapters/fault_injection.py",
+      "language": "python",
+      "sizeLines": 30,
+      "fileCategory": "code"
+    },
+    {
+      "path": "src/underwriting/adapters/jsonl_trace_sink.py",
+      "language": "python",
+      "sizeLines": 31,
+      "fileCategory": "code"
+    },
+    {
+      "path": "src/underwriting/adapters/mock_sources.py",
+      "language": "python",
+      "sizeLines": 67,
+      "fileCategory": "code"
+    },
+    {
+      "path": "src/underwriting/adapters/model_router.py",
+      "language": "python",
+      "sizeLines": 39,
+      "fileCategory": "code"
+    },
+    {
+      "path": "src/underwriting/adapters/system_clock.py",
+      "language": "python",
+      "sizeLines": 12,
+      "fileCategory": "code"
+    },
+    {
+      "path": "src/underwriting/adapters/system_sleeper.py",
+      "language": "python",
+      "sizeLines": 8,
+      "fileCategory": "code"
+    },
+    {
+      "path": "src/underwriting/agents/__init__.py",
+      "language": "python",
+      "sizeLines": 1,
+      "fileCategory": "code"
+    },
+    {
+      "path": "src/underwriting/agents/_masking.py",
+      "language": "python",
+      "sizeLines": 12,
+      "fileCategory": "code"
+    },
+    {
+      "path": "src/underwriting/agents/_output.py",
+      "language": "python",
+      "sizeLines": 35,
+      "fileCategory": "code"
+    },
+    {
+      "path": "src/underwriting/agents/enrichment.py",
+      "language": "python",
+      "sizeLines": 93,
+      "fileCategory": "code"
+    },
+    {
+      "path": "src/underwriting/agents/intake.py",
+      "language": "python",
+      "sizeLines": 78,
+      "fileCategory": "code"
+    },
+    {
+      "path": "src/underwriting/agents/recommendation.py",
+      "language": "python",
+      "sizeLines": 50,
+      "fileCategory": "code"
+    },
+    {
+      "path": "src/underwriting/agents/risk_scoring.py",
+      "language": "python",
+      "sizeLines": 33,
+      "fileCategory": "code"
+    },
+    {
+      "path": "src/underwriting/cli.py",
+      "language": "python",
+      "sizeLines": 344,
+      "fileCategory": "code"
+    },
+    {
+      "path": "src/underwriting/domain/__init__.py",
+      "language": "python",
+      "sizeLines": 1,
+      "fileCategory": "code"
+    },
+    {
+      "path": "src/underwriting/domain/errors.py",
+      "language": "python",
+      "sizeLines": 27,
+      "fileCategory": "code"
+    },
+    {
+      "path": "src/underwriting/domain/models.py",
+      "language": "python",
+      "sizeLines": 149,
+      "fileCategory": "code"
+    },
+    {
+      "path": "src/underwriting/domain/policy.py",
+      "language": "python",
+      "sizeLines": 25,
+      "fileCategory": "code"
+    },
+    {
+      "path": "src/underwriting/model_routing.py",
+      "language": "python",
+      "sizeLines": 62,
+      "fileCategory": "code"
+    },
+    {
+      "path": "src/underwriting/observability/__init__.py",
+      "language": "python",
+      "sizeLines": 1,
+      "fileCategory": "code"
+    },
+    {
+      "path": "src/underwriting/observability/masking.py",
+      "language": "python",
+      "sizeLines": 15,
+      "fileCategory": "code"
+    },
+    {
+      "path": "src/underwriting/observability/pricing.py",
+      "language": "python",
+      "sizeLines": 57,
+      "fileCategory": "code"
+    },
+    {
+      "path": "src/underwriting/observability/summaries.py",
+      "language": "python",
+      "sizeLines": 73,
+      "fileCategory": "code"
+    },
+    {
+      "path": "src/underwriting/observability/trace_event.py",
+      "language": "python",
+      "sizeLines": 64,
+      "fileCategory": "code"
+    },
+    {
+      "path": "src/underwriting/observability/trace_render.py",
+      "language": "python",
+      "sizeLines": 48,
+      "fileCategory": "code"
+    },
+    {
+      "path": "src/underwriting/observability/tracer.py",
+      "language": "python",
+      "sizeLines": 176,
+      "fileCategory": "code"
+    },
+    {
+      "path": "src/underwriting/observability/usage.py",
+      "language": "python",
+      "sizeLines": 30,
+      "fileCategory": "code"
+    },
+    {
+      "path": "src/underwriting/pipeline/__init__.py",
+      "language": "python",
+      "sizeLines": 1,
+      "fileCategory": "code"
+    },
+    {
+      "path": "src/underwriting/pipeline/orchestrator.py",
+      "language": "python",
+      "sizeLines": 182,
+      "fileCategory": "code"
+    },
+    {
+      "path": "src/underwriting/pipeline/retry.py",
+      "language": "python",
+      "sizeLines": 78,
+      "fileCategory": "code"
+    },
+    {
+      "path": "src/underwriting/ports.py",
+      "language": "python",
+      "sizeLines": 73,
+      "fileCategory": "code"
+    },
+    {
+      "path": "src/underwriting/prompts/__init__.py",
+      "language": "python",
+      "sizeLines": 25,
+      "fileCategory": "code"
+    },
+    {
+      "path": "src/underwriting/prompts/enrichment.py",
+      "language": "python",
+      "sizeLines": 57,
+      "fileCategory": "code"
+    },
+    {
+      "path": "src/underwriting/prompts/intake.py",
+      "language": "python",
+      "sizeLines": 81,
+      "fileCategory": "code"
+    },
+    {
+      "path": "src/underwriting/prompts/recommendation.py",
+      "language": "python",
+      "sizeLines": 48,
+      "fileCategory": "code"
+    },
+    {
+      "path": "src/underwriting/prompts/risk_scoring.py",
+      "language": "python",
+      "sizeLines": 49,
+      "fileCategory": "code"
+    },
+    {
+      "path": "src/underwriting/reporting/__init__.py",
+      "language": "python",
+      "sizeLines": 1,
+      "fileCategory": "code"
+    },
+    {
+      "path": "src/underwriting/reporting/cost_report.py",
+      "language": "python",
+      "sizeLines": 230,
+      "fileCategory": "code"
+    },
+    {
+      "path": "src/underwriting/reporting/routing_comparison.py",
+      "language": "python",
+      "sizeLines": 175,
+      "fileCategory": "code"
+    },
+    {
+      "path": "src/underwriting/steps.py",
+      "language": "python",
+      "sizeLines": 15,
+      "fileCategory": "code"
+    },
+    {
+      "path": "tests/eval/grader.py",
+      "language": "python",
+      "sizeLines": 46,
+      "fileCategory": "code"
+    },
+    {
+      "path": "tests/eval/test_real_agents.py",
+      "language": "python",
+      "sizeLines": 303,
+      "fileCategory": "code"
+    },
+    {
+      "path": "tests/eval/test_real_intake.py",
+      "language": "python",
+      "sizeLines": 56,
+      "fileCategory": "code"
+    },
+    {
+      "path": "tests/fakes.py",
+      "language": "python",
+      "sizeLines": 162,
+      "fileCategory": "code"
+    },
+    {
+      "path": "tests/integration/test_failure_sources.py",
+      "language": "python",
+      "sizeLines": 154,
+      "fileCategory": "code"
+    },
+    {
+      "path": "tests/integration/test_full_pipeline.py",
+      "language": "python",
+      "sizeLines": 155,
+      "fileCategory": "code"
+    },
+    {
+      "path": "tests/integration/test_intake_to_enrichment.py",
+      "language": "python",
+      "sizeLines": 119,
+      "fileCategory": "code"
+    },
+    {
+      "path": "tests/integration/test_model_routing.py",
+      "language": "python",
+      "sizeLines": 73,
+      "fileCategory": "code"
+    },
+    {
+      "path": "tests/integration/test_retry_and_escalation.py",
+      "language": "python",
+      "sizeLines": 159,
+      "fileCategory": "code"
+    },
+    {
+      "path": "tests/samples.py",
+      "language": "python",
+      "sizeLines": 113,
+      "fileCategory": "code"
+    },
+    {
+      "path": "tests/test_style_guard.py",
+      "language": "python",
+      "sizeLines": 137,
+      "fileCategory": "code"
+    },
+    {
+      "path": "tests/unit/adapters/test_anthropic_llm.py",
+      "language": "python",
+      "sizeLines": 340,
+      "fileCategory": "code"
+    },
+    {
+      "path": "tests/unit/adapters/test_fault_injection.py",
+      "language": "python",
+      "sizeLines": 60,
+      "fileCategory": "code"
+    },
+    {
+      "path": "tests/unit/adapters/test_jsonl_trace_sink.py",
+      "language": "python",
+      "sizeLines": 87,
+      "fileCategory": "code"
+    },
+    {
+      "path": "tests/unit/adapters/test_mock_sources.py",
+      "language": "python",
+      "sizeLines": 52,
+      "fileCategory": "code"
+    },
+    {
+      "path": "tests/unit/adapters/test_model_router.py",
+      "language": "python",
+      "sizeLines": 81,
+      "fileCategory": "code"
+    },
+    {
+      "path": "tests/unit/adapters/test_system_clock.py",
+      "language": "python",
+      "sizeLines": 18,
+      "fileCategory": "code"
+    },
+    {
+      "path": "tests/unit/adapters/test_system_sleeper.py",
+      "language": "python",
+      "sizeLines": 13,
+      "fileCategory": "code"
+    },
+    {
+      "path": "tests/unit/agents/test_enrichment.py",
+      "language": "python",
+      "sizeLines": 173,
+      "fileCategory": "code"
+    },
+    {
+      "path": "tests/unit/agents/test_intake.py",
+      "language": "python",
+      "sizeLines": 169,
+      "fileCategory": "code"
+    },
+    {
+      "path": "tests/unit/agents/test_output.py",
+      "language": "python",
+      "sizeLines": 56,
+      "fileCategory": "code"
+    },
+    {
+      "path": "tests/unit/agents/test_recommendation.py",
+      "language": "python",
+      "sizeLines": 170,
+      "fileCategory": "code"
+    },
+    {
+      "path": "tests/unit/agents/test_risk_scoring.py",
+      "language": "python",
+      "sizeLines": 104,
+      "fileCategory": "code"
+    },
+    {
+      "path": "tests/unit/data/test_sample_applications.py",
+      "language": "python",
+      "sizeLines": 49,
+      "fileCategory": "code"
+    },
+    {
+      "path": "tests/unit/domain/test_models.py",
+      "language": "python",
+      "sizeLines": 191,
+      "fileCategory": "code"
+    },
+    {
+      "path": "tests/unit/domain/test_policy.py",
+      "language": "python",
+      "sizeLines": 35,
+      "fileCategory": "code"
+    },
+    {
+      "path": "tests/unit/observability/test_masking.py",
+      "language": "python",
+      "sizeLines": 18,
+      "fileCategory": "code"
+    },
+    {
+      "path": "tests/unit/observability/test_pricing.py",
+      "language": "python",
+      "sizeLines": 45,
+      "fileCategory": "code"
+    },
+    {
+      "path": "tests/unit/observability/test_summaries.py",
+      "language": "python",
+      "sizeLines": 87,
+      "fileCategory": "code"
+    },
+    {
+      "path": "tests/unit/observability/test_trace_event.py",
+      "language": "python",
+      "sizeLines": 58,
+      "fileCategory": "code"
+    },
+    {
+      "path": "tests/unit/observability/test_trace_render.py",
+      "language": "python",
+      "sizeLines": 68,
+      "fileCategory": "code"
+    },
+    {
+      "path": "tests/unit/observability/test_tracer.py",
+      "language": "python",
+      "sizeLines": 272,
+      "fileCategory": "code"
+    },
+    {
+      "path": "tests/unit/observability/test_usage.py",
+      "language": "python",
+      "sizeLines": 37,
+      "fileCategory": "code"
+    },
+    {
+      "path": "tests/unit/pipeline/test_retry.py",
+      "language": "python",
+      "sizeLines": 180,
+      "fileCategory": "code"
+    },
+    {
+      "path": "tests/unit/prompts/test_untrusted_input.py",
+      "language": "python",
+      "sizeLines": 114,
+      "fileCategory": "code"
+    },
+    {
+      "path": "tests/unit/reporting/test_cost_report.py",
+      "language": "python",
+      "sizeLines": 199,
+      "fileCategory": "code"
+    },
+    {
+      "path": "tests/unit/reporting/test_routing_comparison.py",
+      "language": "python",
+      "sizeLines": 225,
+      "fileCategory": "code"
+    },
+    {
+      "path": "tests/unit/test_cli.py",
+      "language": "python",
+      "sizeLines": 463,
+      "fileCategory": "code"
+    },
+    {
+      "path": "tests/unit/test_eval_grader.py",
+      "language": "python",
+      "sizeLines": 50,
+      "fileCategory": "code"
+    },
+    {
+      "path": "tests/unit/test_model_routing.py",
+      "language": "python",
+      "sizeLines": 89,
+      "fileCategory": "code"
+    },
+    {
+      "path": "tests/unit/test_ports.py",
+      "language": "python",
+      "sizeLines": 29,
+      "fileCategory": "code"
+    },
+    {
+      "path": "tests/unit/test_steps.py",
+      "language": "python",
+      "sizeLines": 25,
+      "fileCategory": "code"
+    }
+  ],
+  "totalFiles": 98,
+  "filteredByIgnore": 27,
+  "estimatedComplexity": "moderate",
+  "importMap": {
+    ".env.example": [],
+    ".githooks/pre-commit": [],
+    ".github/workflows/ci.yml": [],
+    "README.md": [],
+    "data/applications/app_001_low_risk.json": [],
+    "data/applications/app_002_high_risk.json": [],
+    "data/applications/app_003_borderline.json": [],
+    "docs/ARCHITECTURE.md": [],
+    "docs/PLAN.md": [],
+    "docs/adr/0001-state-pattern.md": [],
+    "docs/cost-latency.md": [],
+    "docs/model-routing.md": [],
+    "pyproject.toml": [],
+    "src/underwriting/__init__.py": [],
+    "src/underwriting/adapters/__init__.py": [],
+    "src/underwriting/adapters/anthropic_llm.py": [
+      "src/underwriting/domain/errors.py",
+      "src/underwriting/ports.py"
+    ],
+    "src/underwriting/adapters/fault_injection.py": [
+      "src/underwriting/domain/errors.py",
+      "src/underwriting/ports.py",
+      "src/underwriting/steps.py"
+    ],
+    "src/underwriting/adapters/jsonl_trace_sink.py": [
+      "src/underwriting/observability/trace_event.py"
+    ],
+    "src/underwriting/adapters/mock_sources.py": [
+      "src/underwriting/domain/errors.py",
+      "src/underwriting/domain/models.py"
+    ],
+    "src/underwriting/adapters/model_router.py": [
+      "src/underwriting/ports.py",
+      "src/underwriting/steps.py"
+    ],
+    "src/underwriting/adapters/system_clock.py": [],
+    "src/underwriting/adapters/system_sleeper.py": [],
+    "src/underwriting/agents/__init__.py": [],
+    "src/underwriting/agents/_masking.py": [
+      "src/underwriting/domain/models.py",
+      "src/underwriting/observability/masking.py"
+    ],
+    "src/underwriting/agents/_output.py": [
+      "src/underwriting/domain/errors.py"
+    ],
+    "src/underwriting/agents/enrichment.py": [
+      "src/underwriting/agents/_masking.py",
+      "src/underwriting/agents/_output.py",
+      "src/underwriting/domain/errors.py",
+      "src/underwriting/domain/models.py",
+      "src/underwriting/ports.py",
+      "src/underwriting/prompts/__init__.py",
+      "src/underwriting/prompts/enrichment.py"
+    ],
+    "src/underwriting/agents/intake.py": [
+      "src/underwriting/agents/_output.py",
+      "src/underwriting/domain/errors.py",
+      "src/underwriting/domain/models.py",
+      "src/underwriting/ports.py",
+      "src/underwriting/prompts/__init__.py",
+      "src/underwriting/prompts/intake.py"
+    ],
+    "src/underwriting/agents/recommendation.py": [
+      "src/underwriting/agents/_masking.py",
+      "src/underwriting/agents/_output.py",
+      "src/underwriting/domain/errors.py",
+      "src/underwriting/domain/models.py",
+      "src/underwriting/domain/policy.py",
+      "src/underwriting/ports.py",
+      "src/underwriting/prompts/__init__.py",
+      "src/underwriting/prompts/recommendation.py"
+    ],
+    "src/underwriting/agents/risk_scoring.py": [
+      "src/underwriting/agents/_masking.py",
+      "src/underwriting/agents/_output.py",
+      "src/underwriting/domain/models.py",
+      "src/underwriting/ports.py",
+      "src/underwriting/prompts/__init__.py",
+      "src/underwriting/prompts/risk_scoring.py"
+    ],
+    "src/underwriting/cli.py": [
+      "src/underwriting/adapters/fault_injection.py",
+      "src/underwriting/adapters/jsonl_trace_sink.py",
+      "src/underwriting/adapters/mock_sources.py",
+      "src/underwriting/adapters/model_router.py",
+      "src/underwriting/adapters/system_clock.py",
+      "src/underwriting/adapters/system_sleeper.py",
+      "src/underwriting/agents/intake.py",
+      "src/underwriting/domain/errors.py",
+      "src/underwriting/domain/models.py",
+      "src/underwriting/model_routing.py",
+      "src/underwriting/observability/masking.py",
+      "src/underwriting/observability/pricing.py",
+      "src/underwriting/observability/summaries.py",
+      "src/underwriting/observability/trace_render.py",
+      "src/underwriting/observability/tracer.py",
+      "src/underwriting/observability/usage.py",
+      "src/underwriting/pipeline/orchestrator.py",
+      "src/underwriting/pipeline/retry.py",
+      "src/underwriting/ports.py",
+      "src/underwriting/reporting/cost_report.py",
+      "src/underwriting/reporting/routing_comparison.py",
+      "src/underwriting/steps.py"
+    ],
+    "src/underwriting/domain/__init__.py": [],
+    "src/underwriting/domain/errors.py": [],
+    "src/underwriting/domain/models.py": [],
+    "src/underwriting/domain/policy.py": [
+      "src/underwriting/domain/models.py"
+    ],
+    "src/underwriting/model_routing.py": [
+      "src/underwriting/observability/pricing.py",
+      "src/underwriting/steps.py"
+    ],
+    "src/underwriting/observability/__init__.py": [],
+    "src/underwriting/observability/masking.py": [],
+    "src/underwriting/observability/pricing.py": [],
+    "src/underwriting/observability/summaries.py": [
+      "src/underwriting/domain/models.py",
+      "src/underwriting/observability/masking.py"
+    ],
+    "src/underwriting/observability/trace_event.py": [],
+    "src/underwriting/observability/trace_render.py": [
+      "src/underwriting/observability/trace_event.py"
+    ],
+    "src/underwriting/observability/tracer.py": [
+      "src/underwriting/domain/errors.py",
+      "src/underwriting/observability/pricing.py",
+      "src/underwriting/observability/trace_event.py",
+      "src/underwriting/observability/usage.py",
+      "src/underwriting/ports.py"
+    ],
+    "src/underwriting/observability/usage.py": [
+      "src/underwriting/ports.py"
+    ],
+    "src/underwriting/pipeline/__init__.py": [],
+    "src/underwriting/pipeline/orchestrator.py": [
+      "src/underwriting/agents/enrichment.py",
+      "src/underwriting/agents/intake.py",
+      "src/underwriting/agents/recommendation.py",
+      "src/underwriting/agents/risk_scoring.py",
+      "src/underwriting/domain/models.py",
+      "src/underwriting/observability/summaries.py",
+      "src/underwriting/observability/tracer.py",
+      "src/underwriting/pipeline/retry.py",
+      "src/underwriting/ports.py"
+    ],
+    "src/underwriting/pipeline/retry.py": [
+      "src/underwriting/domain/errors.py",
+      "src/underwriting/ports.py"
+    ],
+    "src/underwriting/ports.py": [
+      "src/underwriting/domain/models.py",
+      "src/underwriting/observability/trace_event.py"
+    ],
+    "src/underwriting/prompts/__init__.py": [],
+    "src/underwriting/prompts/enrichment.py": [
+      "src/underwriting/prompts/__init__.py"
+    ],
+    "src/underwriting/prompts/intake.py": [
+      "src/underwriting/prompts/__init__.py"
+    ],
+    "src/underwriting/prompts/recommendation.py": [
+      "src/underwriting/prompts/__init__.py"
+    ],
+    "src/underwriting/prompts/risk_scoring.py": [
+      "src/underwriting/prompts/__init__.py"
+    ],
+    "src/underwriting/reporting/__init__.py": [],
+    "src/underwriting/reporting/cost_report.py": [
+      "src/underwriting/observability/pricing.py",
+      "src/underwriting/observability/trace_event.py"
+    ],
+    "src/underwriting/reporting/routing_comparison.py": [
+      "src/underwriting/observability/trace_event.py",
+      "src/underwriting/reporting/cost_report.py",
+      "src/underwriting/steps.py"
+    ],
+    "src/underwriting/steps.py": [
+      "src/underwriting/ports.py"
+    ],
+    "tests/eval/grader.py": [],
+    "tests/eval/test_real_agents.py": [
+      "tests/eval/grader.py"
+    ],
+    "tests/eval/test_real_intake.py": [],
+    "tests/fakes.py": [],
+    "tests/integration/test_failure_sources.py": [
+      "tests/fakes.py",
+      "tests/samples.py"
+    ],
+    "tests/integration/test_full_pipeline.py": [
+      "tests/fakes.py",
+      "tests/samples.py"
+    ],
+    "tests/integration/test_intake_to_enrichment.py": [
+      "tests/fakes.py",
+      "tests/samples.py"
+    ],
+    "tests/integration/test_model_routing.py": [
+      "tests/fakes.py",
+      "tests/samples.py"
+    ],
+    "tests/integration/test_retry_and_escalation.py": [
+      "tests/fakes.py",
+      "tests/samples.py"
+    ],
+    "tests/samples.py": [],
+    "tests/test_style_guard.py": [],
+    "tests/unit/adapters/test_anthropic_llm.py": [],
+    "tests/unit/adapters/test_fault_injection.py": [
+      "tests/fakes.py"
+    ],
+    "tests/unit/adapters/test_jsonl_trace_sink.py": [],
+    "tests/unit/adapters/test_mock_sources.py": [],
+    "tests/unit/adapters/test_model_router.py": [
+      "tests/fakes.py"
+    ],
+    "tests/unit/adapters/test_system_clock.py": [],
+    "tests/unit/adapters/test_system_sleeper.py": [],
+    "tests/unit/agents/test_enrichment.py": [
+      "tests/fakes.py",
+      "tests/samples.py"
+    ],
+    "tests/unit/agents/test_intake.py": [
+      "tests/fakes.py"
+    ],
+    "tests/unit/agents/test_output.py": [],
+    "tests/unit/agents/test_recommendation.py": [
+      "tests/fakes.py",
+      "tests/samples.py"
+    ],
+    "tests/unit/agents/test_risk_scoring.py": [
+      "tests/fakes.py",
+      "tests/samples.py"
+    ],
+    "tests/unit/data/test_sample_applications.py": [],
+    "tests/unit/domain/test_models.py": [],
+    "tests/unit/domain/test_policy.py": [],
+    "tests/unit/observability/test_masking.py": [],
+    "tests/unit/observability/test_pricing.py": [],
+    "tests/unit/observability/test_summaries.py": [
+      "tests/samples.py"
+    ],
+    "tests/unit/observability/test_trace_event.py": [],
+    "tests/unit/observability/test_trace_render.py": [],
+    "tests/unit/observability/test_tracer.py": [
+      "tests/fakes.py"
+    ],
+    "tests/unit/observability/test_usage.py": [
+      "tests/fakes.py"
+    ],
+    "tests/unit/pipeline/test_retry.py": [
+      "tests/fakes.py"
+    ],
+    "tests/unit/prompts/test_untrusted_input.py": [
+      "tests/samples.py"
+    ],
+    "tests/unit/reporting/test_cost_report.py": [],
+    "tests/unit/reporting/test_routing_comparison.py": [],
+    "tests/unit/test_cli.py": [
+      "tests/fakes.py",
+      "tests/samples.py"
+    ],
+    "tests/unit/test_eval_grader.py": [
+      "tests/eval/grader.py",
+      "tests/fakes.py"
+    ],
+    "tests/unit/test_model_routing.py": [],
+    "tests/unit/test_ports.py": [],
+    "tests/unit/test_steps.py": []
+  }
+}

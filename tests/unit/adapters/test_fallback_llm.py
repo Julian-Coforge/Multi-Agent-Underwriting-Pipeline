@@ -5,7 +5,11 @@ import contextlib
 import pytest
 
 from tests.fakes import ExplodingLLM, ScriptedLLM
-from underwriting.adapters.fallback_llm import FallbackLLM, with_fallback
+from underwriting.adapters.fallback_llm import (
+    FALLBACK_STEPS,
+    FallbackLLM,
+    fallback_clients_by_step,
+)
 from underwriting.domain.errors import PermanentError, TransientError
 from underwriting.ports import LLMClient, LLMRequest
 
@@ -113,23 +117,49 @@ def test_fallback_permanent_failure_is_raised() -> None:
         llm.complete(REQUEST)
 
 
-# ---------- with_fallback: one client per routed model ----------
-def _built(model: str) -> LLMClient:
-    build = with_fallback(
+# ---------- fallback_clients_by_step: only intake and enrichment fall back ----------
+PLAN = {"intake": OPUS, "enrichment": OPUS, "risk_scoring": OPUS, "recommendation": OPUS}
+
+
+def _clients(plan: dict[str, str] = PLAN) -> dict[str, LLMClient]:
+    return fallback_clients_by_step(
+        plan,
         primary_for_model=lambda m: ScriptedLLM([TIMEOUT], model=m),
         fallback_for_model=lambda m: ScriptedLLM(["{}"], model=m),
         fallback_model=HAIKU,
     )
-    return build(model)
 
 
-def test_with_fallback_wraps_a_model_other_than_the_fallback() -> None:
-    assert isinstance(_built(OPUS), FallbackLLM)
+def test_fallback_steps_are_intake_and_enrichment_only() -> None:
+    assert frozenset({"intake", "enrichment"}) == FALLBACK_STEPS
 
 
-def test_with_fallback_wrapped_client_answers_with_the_fallback_model() -> None:
-    assert _built(OPUS).complete(REQUEST).model == HAIKU
+@pytest.mark.parametrize("step", ["intake", "enrichment"], ids=str)
+def test_fallback_clients_wrap_a_fallback_step(step: str) -> None:
+    assert isinstance(_clients()[step], FallbackLLM)
 
 
-def test_with_fallback_leaves_the_fallback_model_itself_unwrapped() -> None:
-    assert not isinstance(_built(HAIKU), FallbackLLM)
+@pytest.mark.parametrize("step", ["intake", "enrichment"], ids=str)
+def test_fallback_step_is_answered_by_the_fallback_model(step: str) -> None:
+    assert _clients()[step].complete(REQUEST).model == HAIKU
+
+
+@pytest.mark.parametrize("step", ["risk_scoring", "recommendation"], ids=str)
+def test_fallback_clients_leave_a_judgement_step_unwrapped(step: str) -> None:
+    assert not isinstance(_clients()[step], FallbackLLM)
+
+
+@pytest.mark.parametrize("step", ["risk_scoring", "recommendation"], ids=str)
+def test_judgement_step_transient_failure_is_raised_for_the_retry_policy(step: str) -> None:
+    with pytest.raises(TransientError):
+        _clients()[step].complete(REQUEST)
+
+
+def test_fallback_step_planned_on_the_fallback_model_is_unwrapped() -> None:
+    clients = _clients({**PLAN, "intake": HAIKU})
+
+    assert not isinstance(clients["intake"], FallbackLLM)
+
+
+def test_fallback_clients_cover_every_planned_step() -> None:
+    assert set(_clients()) == set(PLAN)
