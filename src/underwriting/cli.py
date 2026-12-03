@@ -11,6 +11,8 @@ Usage:
     uw run --model intake=claude-haiku-5-5 <file>                    (override one agent's model)
     uw compare traces/routing/all-opus traces/routing/mixed          (first folder is the baseline)
     uw run --show-trace --request-timeout 0.001 <file>               (a real SDK timeout, escalates)
+    uw run --show-trace --fallback-model claude-haiku-5-5 --inject-fault risk_scoring=1 <file>
+                                       (Opus times out once, Haiku answers; no retry needed)
 """
 
 import argparse
@@ -18,10 +20,11 @@ import json
 import os
 import sys
 import uuid
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any, TextIO, cast
 
+from underwriting.adapters.fallback_llm import with_fallback
 from underwriting.adapters.fault_injection import FaultInjectingLLM
 from underwriting.adapters.jsonl_trace_sink import JsonlTraceSink
 from underwriting.adapters.mock_sources import (
@@ -37,7 +40,7 @@ from underwriting.domain.errors import PermanentError, TransientError
 from underwriting.domain.models import RawApplication
 from underwriting.model_routing import ROUTING_PRESETS, describe_routing, resolve_routing
 from underwriting.observability.masking import mask_identifier
-from underwriting.observability.pricing import call_cost_usd
+from underwriting.observability.pricing import call_cost_usd, is_priced
 from underwriting.observability.summaries import summarise_case_result, summarise_enriched_case
 from underwriting.observability.trace_render import render_trace
 from underwriting.observability.tracer import Tracer
@@ -180,6 +183,29 @@ def build_llm(
     return AnthropicLLM(client, model=model, effort=effort)
 
 
+def build_pipeline_llm(
+    plan: Mapping[str, str],
+    client_for_model: Callable[[str], LLMClient],
+    fallback_model: str | None,
+    faults: Mapping[str, int],
+) -> LLMClient:
+    """Wire routing, optional fallback and optional fault injection into one client.
+
+    Without a fallback, injected faults wrap the routed client, as in M7: they cost
+    attempts and show retry then escalate. With a fallback, they hit only the planned
+    model, so the demo shows the fallback model stepping in within the same attempt.
+    """
+    if fallback_model is None:
+        routed = routed_llm(plan, client_for_model)
+        return FaultInjectingLLM(routed, faults) if faults else routed
+    primary_for_model = (
+        (lambda model: FaultInjectingLLM(client_for_model(model), faults))
+        if faults
+        else client_for_model
+    )
+    return routed_llm(plan, with_fallback(primary_for_model, client_for_model, fallback_model))
+
+
 def _fault(value: str) -> tuple[str, int]:
     step, separator, count = value.partition("=")
     if not separator or step not in STEPS or not count.isdigit():
@@ -258,6 +284,16 @@ def _parser() -> argparse.ArgumentParser:
             "value such as 0.001 makes the real SDK time out, to show retry then escalate"
         ),
     )
+    run.add_argument(
+        "--fallback-model",
+        default=None,
+        metavar="MODEL",
+        help=(
+            "if an agent's planned model fails transiently (timeout, rate limit, overload), "
+            "send the same request to MODEL in the same attempt; default: no fallback, so the "
+            "retry policy handles the failure"
+        ),
+    )
     report = commands.add_parser("report", help="cost and latency analysis from trace files")
     report.add_argument(
         "traces_dir", type=Path, nargs="?", default=DEFAULT_TRACE_DIR, help="folder of JSONL traces"
@@ -319,16 +355,23 @@ def main(
         plan = resolve_routing(default_model(), args.routing, args.model)
     except ValueError as error:
         parser.error(str(error))
+    if args.fallback_model is not None and not is_priced(args.fallback_model):
+        parser.error(f"no price configured for fallback model {args.fallback_model!r}")
     application = load_application(args.application)
     print(f"models  {describe_routing(plan)}", file=out)
-    llm = routed_llm(plan, lambda model: llm_factory(model, args.request_timeout))
+    if args.fallback_model is not None:
+        print(f"fallback  {args.fallback_model}", file=out)
+
+    def client_for_model(model: str) -> LLMClient:
+        return llm_factory(model, args.request_timeout)
+
     if args.step == "intake":
-        return run_intake(application, llm, out)
+        intake_llm = build_pipeline_llm(plan, client_for_model, args.fallback_model, {})
+        return run_intake(application, intake_llm, out)
 
     sink = JsonlTraceSink(args.trace_dir)
     tracer = Tracer(sink, clock or SystemClock(), new_trace_id(), application.application_id)
-    if args.inject_fault:
-        llm = FaultInjectingLLM(llm, dict(args.inject_fault))
+    llm = build_pipeline_llm(plan, client_for_model, args.fallback_model, dict(args.inject_fault))
     deps = PipelineDeps(
         llm=llm,
         credit_bureau=InMemoryCreditBureau(),

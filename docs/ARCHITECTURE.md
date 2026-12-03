@@ -155,6 +155,27 @@ PermanentError on any attempt: status "failed", escalate at once (no retry, no w
 - `--step enrichment` (two agents only) has no `CaseResult`, so there an escalation stops the run with exit code 2 (permanent) or 3 (transient).
 - `uw run --inject-fault STEP=N` makes the first N model calls for that step fail with a simulated timeout (`adapters/fault_injection.py`). N=2 shows recovery; N=3 shows escalation. The faulted calls are never sent, so they cost nothing.
 
+### Model fallback (M13)
+
+```
+planned model ──ok──────────────────────────────▶ response (fallback_from = None)
+   │ TransientError (timeout, 429, overload, 5xx)
+   ▼
+fallback model ──ok─────────────────────────────▶ response (model = fallback,
+   │                                                fallback_from = "<planned> failed: <error>")
+   │ TransientError
+   ▼
+TransientError naming both errors ──▶ retry policy (next attempt starts with the planned model)
+
+PermanentError from the planned model: raised unchanged, no fallback (any model would fail)
+```
+
+- Off by default. `uw run --fallback-model MODEL` turns it on for every agent; a step already planned on MODEL gets no wrapper.
+- It sits inside one attempt, below the retry policy: a fallback that succeeds costs no retry and no backoff. Malformed output is still retried, not sent to the fallback, because validation happens in the agent after the model call returns.
+- The trace event's `model` is the model that answered, and `fallback_from` says which model failed first and why. `uw run --show-trace` prints it as a `fallback:` line under the span. The span is priced on the model that answered; the failed planned call is recorded as 0 tokens, so under real timeouts its cost is a lower bound, as for retries.
+- With a fallback set, `--inject-fault` faults only the planned model, so the demo shows the fallback stepping in: `uw run --show-trace --fallback-model claude-haiku-5-5 --inject-fault risk_scoring=1 <file>`. Without a fallback, faults behave as in M7.
+- `--request-timeout` applies to both models, so `--request-timeout 0.001` with a fallback still escalates: the fallback times out too.
+
 ---
 
 ## 4. File and function reference
@@ -182,7 +203,7 @@ PermanentError on any attempt: status "failed", escalate at once (no retry, no w
 | Name | Purpose |
 |---|---|
 | `LLMRequest` | One model call: system prompt, user prompt, JSON output schema, prompt version, max tokens. |
-| `LLMResponse` | The reply text, plus input tokens, output tokens and the model ID (for cost and tracing). |
+| `LLMResponse` | The reply text, plus input tokens, output tokens and the model ID (for cost and tracing). `fallback_from` (M13) is set only when a fallback model answered: which planned model failed, and its error. |
 | `LLMClient` | Protocol with `complete(request) -> LLMResponse`. |
 | `Clock`, `Sleeper` | Injected time, so tracing (M3) and retry backoff (M7) are deterministic in tests. |
 | `CreditBureau`, `ClaimsHistory`, `PropertyData` | Protocols for the three external data sources the enrichment agent uses. |
@@ -216,6 +237,7 @@ There is one file per agent: `intake.py`, `enrichment.py`, `risk_scoring.py`, `r
 |---|---|
 | `anthropic_llm.py` | `AnthropicLLM(client, model, effort="low")`. Its `complete()` calls `messages.create` with a JSON-schema output format and maps SDK exceptions to `TransientError` or `PermanentError`. The SDK's own retries are off (`max_retries=0`) so that our retry layer sees and traces every attempt. |
 | `fault_injection.py` | `FaultInjectingLLM(inner, {step: n})` fails the first n calls for a step with a `TransientError` ("injected fault: simulated timeout"), before any request is sent. The step comes from `steps.step_of`. It wraps the model router, so faults and routing combine. Used by `--inject-fault` and the M7 tests. |
+| `fallback_llm.py` | `FallbackLLM(primary, primary_model, fallback)` (M13): on a `TransientError` from the planned model, sends the same request to the fallback model in the same attempt and returns its response with `fallback_from` set. A `PermanentError` or an unclassified exception from the planned model is raised unchanged; if the fallback also fails transiently, a `TransientError` naming both goes to the retry policy. `with_fallback(primary_for_model, fallback_for_model, fallback_model)` wraps a per-model client factory for `routed_llm`; the fallback model itself is left unwrapped. |
 | `model_router.py` | `ModelRoutingLLM({step: client})` is one `LLMClient` that forwards each request to the client for its step (M9). It requires a client for every step. `routed_llm(plan, client_for_model)` builds it from a step-to-model plan with one client per distinct model, so an all-Opus plan opens one connection. Agents and the orchestrator are unchanged; the trace records the model that actually answered each span. |
 | `system_sleeper.py` | `SystemSleeper`: the real wait between retries (`time.sleep`). |
 | `jsonl_trace_sink.py` | `JsonlTraceSink(directory)`. `emit(event)` appends one JSON line to `<directory>/<case_id>.jsonl`; `path_for(case_id)` gives that path, and raises `ValueError` if it would resolve outside the directory (M12). It is append-only: re-running a case adds a new trace with a new `trace_id`. |
@@ -232,7 +254,7 @@ There is one file per agent: `intake.py`, `enrichment.py`, `risk_scoring.py`, `r
 | `trace_event.py` | The trace schema. `TraceEvent` (fields in section 1), `TokenUsage` (`input`, `output`, `total`, where total must equal the sum; build it with `TokenUsage.of(in, out)`), and `TraceStatus`: `ok`, `retry` (failed, another attempt follows), `failed` (failed, no attempt follows) and `escalated` (the orchestrator's hand-off to a human). |
 | `tracer.py` | `Tracer(sink, clock, trace_id, case_id)`. `span(step=, agent=, llm=, run=, input_summary=, summarise=, attempt=1, retry_follows=False)` runs one agent attempt and emits one event (see section 1); a `TransientError` with `retry_follows` is marked `retry`. `record_escalation(step, attempts, error)` emits the orchestrator's `escalated` event (zero tokens and cost). `events` holds every event so far, for rendering. |
 | `summaries.py` | `summarise_application`, `summarise_profile`, `summarise_enriched_case`, `summarise_assessment`, `summarise_recommendation`: the small, masked dicts that go into a trace's `input` and `output`. `summarise_case_result` is what the CLI prints at the end. |
-| `trace_render.py` | `render_trace(events)` returns the console table: one row per span with its input and output under it, and a totals line. |
+| `trace_render.py` | `render_trace(events)` returns the console table: one row per span with its input and output under it, and a totals line. A span answered by a fallback model gets a `fallback:` line (M13). |
 
 ### `src/underwriting/reporting/`
 
@@ -245,7 +267,8 @@ There is one file per agent: `intake.py`, `enrichment.py`, `risk_scoring.py`, `r
 
 | Function | Purpose |
 |---|---|
-| `main(argv, llm_factory, out, clock, new_trace_id, sleeper, default_model)` | Parses `uw run [--step {intake,enrichment,all}] [--show-trace] [--trace-dir DIR] [--inject-fault STEP=N] [--routing {all-opus,all-haiku,mixed}] [--model STEP=MODEL] <file>`, `uw report [DIR]` and `uw compare DIR DIR [DIR ...]`. Since M9, `llm_factory(model)` builds a client for one model ID, and `main` wraps one per distinct model in the router; `default_model()` gives the model for steps the routing does not set. The default step is `all`. Wires the real adapters (Anthropic, mock sources, JSONL sink, system clock). Returns exit code 0 (OK, including an escalated case), 2 (permanent failure) or 3 (transient failure). |
+| `main(argv, llm_factory, out, clock, new_trace_id, sleeper, default_model)` | Parses `uw run [--step {intake,enrichment,all}] [--show-trace] [--trace-dir DIR] [--inject-fault STEP=N] [--routing {all-opus,all-haiku,mixed}] [--model STEP=MODEL] [--request-timeout SECONDS] [--fallback-model MODEL] <file>`, `uw report [DIR]` and `uw compare DIR DIR [DIR ...]`. Since M9, `llm_factory(model)` builds a client for one model ID, and `main` wraps one per distinct model in the router; `default_model()` gives the model for steps the routing does not set. The default step is `all`. Wires the real adapters (Anthropic, mock sources, JSONL sink, system clock). Returns exit code 0 (OK, including an escalated case), 2 (permanent failure) or 3 (transient failure). |
+| `build_pipeline_llm(plan, client_for_model, fallback_model, faults)` | Wires routing, the optional fallback (M13) and optional fault injection into one `LLMClient`. Without a fallback, faults wrap the routed client (M7 behaviour); with one, they wrap only the planned model, so the fallback can step in. |
 | `load_application(path)` | Reads an application JSON file into a `RawApplication`. |
 | `run_intake(application, llm, out)` | Runs intake, then prints the profile (ID masked), tokens and cost. |
 | `run_report(traces_dir, out)` | `uw report [DIR]`: prints the cost and latency report for every trace in the folder (default `traces/`). |
@@ -299,11 +322,22 @@ uw run --routing all-opus  --trace-dir traces/routing/all-opus  data/application
 uw run --routing mixed     --trace-dir traces/routing/mixed     data/applications/app_001_low_risk.json
 uw run --routing all-haiku --trace-dir traces/routing/all-haiku data/applications/app_001_low_risk.json
 uw compare traces/routing/all-opus traces/routing/mixed traces/routing/all-haiku
+
+# M13: model fallback (Opus times out once on risk scoring, Haiku answers in the same attempt)
+uw run --show-trace --trace-dir /tmp/uw --fallback-model claude-haiku-5-5 --inject-fault risk_scoring=1 data/applications/app_001_low_risk.json
 ```
 
 ---
 
 ## 7. Changelog
+
+### M13: model fallback
+
+- **New `adapters/fallback_llm.py`.** `FallbackLLM` sends a request to a second model when the planned one fails transiently (timeout, rate limit, overload, server error), within the same attempt. Permanent failures and bugs are not absorbed. If both models fail, the retry policy takes over as before. `with_fallback` plugs it into model routing per model.
+- **CLI:** `uw run --fallback-model MODEL`, off by default so existing runs and traces are unchanged. An unpriced fallback model is a usage error. With a fallback, `--inject-fault` faults only the planned model, to demonstrate the fallback.
+- **Tracing:** `LLMResponse.fallback_from` and `TraceEvent.fallback_from` (optional, so older traces still load) record which model failed and why; `model` is the model that answered. `render_trace` shows a `fallback:` line.
+- **Why fallback is not the default:** in underwriting a silent model swap changes who made the decision. The trace makes every fallback visible, and the policy band check still applies to the fallback's decision.
+- 791 tests (46 more), still 100% coverage. Unit tests in `tests/unit/adapters/test_fallback_llm.py`; integration through the real orchestrator in `tests/integration/test_model_fallback.py`.
 
 ### M12: edge-case fixes, high severity (after submission)
 

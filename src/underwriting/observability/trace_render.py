@@ -25,6 +25,8 @@ def _detail(event: TraceEvent) -> list[str]:
         lines.append(f"       out: {json.dumps(event.output, ensure_ascii=False)}")
     if event.error is not None:
         lines.append(f"       err: {event.error}")
+    if event.fallback_from is not None:
+        lines.append(f"       fallback: {event.fallback_from}; answered by {event.model}")
     return lines
 
 

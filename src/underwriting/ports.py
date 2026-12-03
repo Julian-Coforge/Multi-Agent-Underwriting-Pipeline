@@ -35,6 +35,8 @@ class LLMResponse:
     input_tokens: int
     output_tokens: int
     model: str
+    # Set only when a fallback model answered: which model failed first, and why (M13).
+    fallback_from: str | None = None
 
 
 class LLMClient(Protocol):
