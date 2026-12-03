@@ -91,6 +91,10 @@ def _traced_step[T](
 
 
 def run_intake(application: RawApplication, deps: PipelineDeps, tracer: Tracer) -> ApplicantProfile:
+    """Intake step: returns a profile.
+
+    Raises ``StepEscalatedError`` if intake cannot succeed.
+    """
     return _traced_step(
         step="intake",
         deps=deps,
@@ -102,6 +106,10 @@ def run_intake(application: RawApplication, deps: PipelineDeps, tracer: Tracer) 
 
 
 def run_enrichment(profile: ApplicantProfile, deps: PipelineDeps, tracer: Tracer) -> EnrichedCase:
+    """Enrichment step: returns an enriched case.
+
+    Raises ``StepEscalatedError`` if enrichment cannot succeed.
+    """
     return _traced_step(
         step="enrichment",
         deps=deps,
@@ -115,6 +123,10 @@ def run_enrichment(profile: ApplicantProfile, deps: PipelineDeps, tracer: Tracer
 
 
 def run_risk_scoring(case: EnrichedCase, deps: PipelineDeps, tracer: Tracer) -> RiskAssessment:
+    """Risk scoring step: returns a risk assessment.
+
+    Raises ``StepEscalatedError`` if risk scoring cannot succeed.
+    """
     return _traced_step(
         step="risk_scoring",
         deps=deps,
@@ -128,6 +140,10 @@ def run_risk_scoring(case: EnrichedCase, deps: PipelineDeps, tracer: Tracer) -> 
 def run_recommendation(
     assessment: RiskAssessment, case: EnrichedCase, deps: PipelineDeps, tracer: Tracer
 ) -> Recommendation:
+    """Recommendation step: returns a recommendation.
+
+    Raises ``StepEscalatedError`` if recommendation cannot succeed.
+    """
     return _traced_step(
         step="recommendation",
         deps=deps,
