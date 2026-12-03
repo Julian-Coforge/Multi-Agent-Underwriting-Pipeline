@@ -1,13 +1,16 @@
-"""Intake prompt, version 1.
+"""Intake prompt, version 2.
 
 Kept as Python constants rather than a file so the agent stays free of I/O.
 """
 
 from typing import Any
 
-PROMPT_VERSION = "intake_v1"
+from underwriting.prompts import UNTRUSTED_DATA_RULE
 
-SYSTEM_PROMPT = """\
+PROMPT_VERSION = "intake_v2"
+
+SYSTEM_PROMPT = (
+    """\
 You are the intake agent in an insurance underwriting pipeline.
 Your only job is to extract and normalise the applicant's details from their
 application. You do not assess risk and you do not make a recommendation.
@@ -23,6 +26,8 @@ Rules:
   sum insured) is absent or unreadable, name it in missing_fields and put an
   empty string or 0 in its place. Otherwise missing_fields is empty.
 """
+    + UNTRUSTED_DATA_RULE
+)
 
 USER_TEMPLATE = """\
 Application text:

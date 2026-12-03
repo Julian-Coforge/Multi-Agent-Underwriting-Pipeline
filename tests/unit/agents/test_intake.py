@@ -126,7 +126,7 @@ def test_intake_agent_passes_prompt_version_to_llm() -> None:
 
     intake_agent(APPLICATION, llm)
 
-    assert llm.requests[0].prompt_version == "intake_v1"
+    assert llm.requests[0].prompt_version == "intake_v2"
 
 
 def test_intake_agent_without_form_fields_says_none() -> None:

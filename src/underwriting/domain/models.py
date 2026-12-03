@@ -28,6 +28,17 @@ class CoverageType(StrEnum):
     LIFE = "life"
 
 
+# ---------- limits on untrusted input ----------
+# The application ID names the trace file (``<trace_dir>/<id>.jsonl``), so it may hold
+# only characters that cannot form a path.
+APPLICATION_ID_PATTERN = r"^[A-Za-z0-9_-]{1,64}$"
+# Free text is copied into later prompts. Caps keep a hostile or broken input from
+# filling the context window; each is far above any real application.
+MAX_SUBMITTED_TEXT_CHARS = 20_000
+MAX_FULL_NAME_CHARS = 200
+MAX_CLAIM_DESCRIPTION_CHARS = 500
+
+
 class Decision(StrEnum):
     APPROVE = "approve"
     DENY = "deny"
@@ -38,22 +49,22 @@ class Decision(StrEnum):
 class RawApplication(_Message):
     """What the applicant submitted, before any interpretation."""
 
-    application_id: str = Field(min_length=1)
-    submitted_text: str = Field(min_length=1)
+    application_id: str = Field(pattern=APPLICATION_ID_PATTERN)
+    submitted_text: str = Field(min_length=1, max_length=MAX_SUBMITTED_TEXT_CHARS)
     form_fields: dict[str, str] = Field(default_factory=dict)
 
 
 class DeclaredClaim(_Message):
     year: int = Field(ge=1900, le=2100)
     amount_usd: float = Field(ge=0)
-    description: str = Field(min_length=1)
+    description: str = Field(min_length=1, max_length=MAX_CLAIM_DESCRIPTION_CHARS)
 
 
 class ApplicantProfile(_Message):
     """Intake output: normalised, validated applicant data."""
 
     application_id: str = Field(min_length=1)
-    full_name: str = Field(min_length=1)
+    full_name: str = Field(min_length=1, max_length=MAX_FULL_NAME_CHARS)
     date_of_birth: date
     national_id: str = Field(min_length=4)
     coverage_type: CoverageType

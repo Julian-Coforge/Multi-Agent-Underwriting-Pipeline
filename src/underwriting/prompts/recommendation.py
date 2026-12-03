@@ -1,10 +1,13 @@
-"""Recommendation prompt, version 1."""
+"""Recommendation prompt, version 2."""
 
 from typing import Any
 
-PROMPT_VERSION = "recommendation_v1"
+from underwriting.prompts import UNTRUSTED_DATA_RULE
 
-SYSTEM_PROMPT = """\
+PROMPT_VERSION = "recommendation_v2"
+
+SYSTEM_PROMPT = (
+    """\
 You are the recommendation agent in an insurance underwriting pipeline.
 You receive a risk assessment and the enriched case behind it. Decide one of:
 approve, deny, refer_to_human.
@@ -19,6 +22,8 @@ Underwriting policy (binding):
 rationale: two or three sentences a human underwriter can act on, naming the
 facts that drove the decision. Use only the facts given.
 """
+    + UNTRUSTED_DATA_RULE
+)
 
 USER_TEMPLATE = """\
 <risk_assessment>

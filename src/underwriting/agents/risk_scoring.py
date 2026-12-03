@@ -4,6 +4,7 @@ from underwriting.agents._masking import masked_case_json
 from underwriting.agents._output import parse_json_object, validate_output
 from underwriting.domain.models import EnrichedCase, RiskAssessment
 from underwriting.ports import LLMClient, LLMRequest
+from underwriting.prompts import escape_tags
 from underwriting.prompts import risk_scoring as prompt
 
 AGENT = "risk_scoring"
@@ -12,7 +13,7 @@ AGENT = "risk_scoring"
 def build_risk_scoring_request(case: EnrichedCase) -> LLMRequest:
     return LLMRequest(
         system=prompt.SYSTEM_PROMPT,
-        user=prompt.USER_TEMPLATE.format(case=masked_case_json(case)),
+        user=prompt.USER_TEMPLATE.format(case=escape_tags(masked_case_json(case))),
         output_schema=prompt.OUTPUT_SCHEMA,
         prompt_version=prompt.PROMPT_VERSION,
         max_tokens=prompt.MAX_TOKENS,

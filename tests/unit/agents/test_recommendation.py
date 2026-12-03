@@ -78,7 +78,7 @@ def test_recommendation_agent_passes_prompt_version_to_llm() -> None:
 
     recommendation_agent(ASSESSMENT, CASE, llm)
 
-    assert llm.requests[0].prompt_version == "recommendation_v1"
+    assert llm.requests[0].prompt_version == "recommendation_v2"
 
 
 # ---------- policy guard ----------

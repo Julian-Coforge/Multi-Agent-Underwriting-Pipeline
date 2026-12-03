@@ -1,10 +1,13 @@
-"""Enrichment prompt, version 1."""
+"""Enrichment prompt, version 2."""
 
 from typing import Any
 
-PROMPT_VERSION = "enrichment_v1"
+from underwriting.prompts import UNTRUSTED_DATA_RULE
 
-SYSTEM_PROMPT = """\
+PROMPT_VERSION = "enrichment_v2"
+
+SYSTEM_PROMPT = (
+    """\
 You are the enrichment agent in an insurance underwriting pipeline.
 You receive an applicant's declared profile and records retrieved from external
 sources: a credit report, a claims history and, for home cover, a property report.
@@ -20,6 +23,8 @@ Rules:
 - Use only the facts given. Never invent a record.
 - Do not score the risk and do not recommend a decision; later agents do that.
 """
+    + UNTRUSTED_DATA_RULE
+)
 
 USER_TEMPLATE = """\
 <declared_profile>

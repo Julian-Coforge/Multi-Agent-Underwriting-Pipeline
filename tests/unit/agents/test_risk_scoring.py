@@ -77,7 +77,7 @@ def test_risk_scoring_agent_passes_prompt_version_to_llm() -> None:
 
     risk_scoring_agent(CASE, llm)
 
-    assert llm.requests[0].prompt_version == "risk_scoring_v1"
+    assert llm.requests[0].prompt_version == "risk_scoring_v2"
 
 
 # ---------- failure paths ----------

@@ -27,18 +27,23 @@ from underwriting.domain.models import CaseResult, Decision, Escalation
 from underwriting.observability.trace_event import TraceEvent, TraceStatus
 from underwriting.observability.tracer import Tracer
 from underwriting.pipeline.orchestrator import PipelineDeps, run_case
-from underwriting.ports import CreditBureau, LLMClient
+from underwriting.ports import CreditBureau, LLMClient, PropertyData
 
 
 class _Run:
-    def __init__(self, llm: LLMClient, credit_bureau: CreditBureau | None = None) -> None:
+    def __init__(
+        self,
+        llm: LLMClient,
+        credit_bureau: CreditBureau | None = None,
+        property_data: PropertyData | None = None,
+    ) -> None:
         self.sleeper = RecordingSleeper()
         self.tracer = Tracer(InMemoryTraceSink(), FakeClock(), "trace-1", "APP-001")
         deps = PipelineDeps(
             llm=llm,
             credit_bureau=credit_bureau or InMemoryCreditBureau(),
             claims_history=InMemoryClaimsHistory(),
-            property_data=InMemoryPropertyData(),
+            property_data=property_data or InMemoryPropertyData(),
             sleeper=self.sleeper,
         )
         self.result: CaseResult = run_case(RAW_APPLICATION, deps, self.tracer)
@@ -132,3 +137,18 @@ def test_unclassified_exception_is_escalated_as_permanent_without_retry() -> Non
 
 def test_unclassified_exception_escalation_names_the_original_error() -> None:
     assert "unclassified KeyError" in _escalation(UNCLASSIFIED).error
+
+
+# ---------- home cover with no property record ----------
+# The sample application is home cover; an empty register has no record for it.
+NO_PROPERTY_RECORD = _Run(ScriptedLLM(FULL_PIPELINE_SCRIPT), property_data=InMemoryPropertyData({}))
+
+
+def test_home_cover_without_property_record_escalates_enrichment_after_one_attempt() -> None:
+    escalation = _escalation(NO_PROPERTY_RECORD)
+
+    assert (escalation.step, escalation.attempts) == ("enrichment", 1)
+
+
+def test_home_cover_without_property_record_never_scores_risk() -> None:
+    assert NO_PROPERTY_RECORD.events("risk_scoring") == []

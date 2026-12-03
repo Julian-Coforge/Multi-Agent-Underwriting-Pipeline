@@ -4,6 +4,7 @@ from underwriting.agents._output import parse_json_object, validate_output
 from underwriting.domain.errors import PermanentError, TransientError
 from underwriting.domain.models import ApplicantProfile, RawApplication
 from underwriting.ports import LLMClient, LLMRequest
+from underwriting.prompts import escape_tags
 from underwriting.prompts import intake as prompt
 
 AGENT = "intake"
@@ -45,7 +46,8 @@ def build_intake_request(application: RawApplication) -> LLMRequest:
     return LLMRequest(
         system=prompt.SYSTEM_PROMPT,
         user=prompt.USER_TEMPLATE.format(
-            submitted_text=application.submitted_text, form_fields=form_fields or "(none)"
+            submitted_text=escape_tags(application.submitted_text),
+            form_fields=escape_tags(form_fields) or "(none)",
         ),
         output_schema=prompt.OUTPUT_SCHEMA,
         prompt_version=prompt.PROMPT_VERSION,
