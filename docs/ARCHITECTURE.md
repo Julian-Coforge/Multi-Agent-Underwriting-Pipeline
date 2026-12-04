@@ -340,6 +340,7 @@ uw run --show-trace --trace-dir /tmp/uw --fallback-model claude-haiku-5-5 --inje
 - **Why fallback is not the default:** in underwriting a silent model swap changes who made the decision. The trace makes every fallback visible, and the policy band check still applies to the fallback's decision.
 - **Judgement steps never fall back** (after review): risk scoring and recommendation keep retry then escalate, because the routing comparison found Haiku not trusted for judgement. Only intake (identity checked against the form in code) and enrichment fall back.
 - **Eval fixes** (after review): the flood risk-factor eval is now judged by the grader instead of matching the word "flood"; four positive controls (right meaning, other words) join the four negative controls, so a grader that always answers "no" fails. 33 paid evals.
+- **Final traces re-recorded** (after review): `traces/final/` now holds runs on the final code (`_v2` prompts). Mean $0.0310 and 10.5 s per case, p95 11.4 s; same verdict (batch, not real-time). `docs/cost-latency.md` updated.
 - 804 tests (59 more), still 100% coverage. Unit tests in `tests/unit/adapters/test_fallback_llm.py`; integration through the real orchestrator in `tests/integration/test_model_fallback.py`.
 
 ### M12: edge-case fixes, high severity (after submission)
