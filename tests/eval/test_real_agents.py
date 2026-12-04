@@ -14,16 +14,21 @@ Deselected by default and in CI. Run locally with:
 """
 
 import os
-from datetime import date
 
 import pytest
 from dotenv import load_dotenv
 
+from tests.eval.cases import (
+    BORDERLINE_PROFILE,
+    FLOOD_RAISES_RISK,
+    HIGH_RISK_PROFILE,
+    IN_FLOOD_ZONE,
+    LOW_RISK_PROFILE,
+    UNDECLARED_CLAIM_YEARS,
+    undeclared,
+)
 from tests.eval.grader import text_says
 from underwriting.adapters.mock_sources import (
-    BORDERLINE_ID,
-    HIGH_RISK_ID,
-    LOW_RISK_ID,
     InMemoryClaimsHistory,
     InMemoryCreditBureau,
     InMemoryPropertyData,
@@ -34,9 +39,7 @@ from underwriting.agents.risk_scoring import risk_scoring_agent
 from underwriting.cli import build_llm, configured_default_model
 from underwriting.domain.models import (
     ApplicantProfile,
-    CoverageType,
     Decision,
-    DeclaredClaim,
     EnrichedCase,
     Recommendation,
     RiskAssessment,
@@ -50,55 +53,6 @@ pytestmark = [
     pytest.mark.eval,
     pytest.mark.skipif(not os.environ.get("ANTHROPIC_API_KEY"), reason="ANTHROPIC_API_KEY not set"),
 ]
-
-LOW_RISK_PROFILE = ApplicantProfile(
-    application_id="APP-001",
-    full_name="Priya Raman",
-    date_of_birth=date(1986, 4, 12),
-    national_id=LOW_RISK_ID,
-    coverage_type=CoverageType.HOME,
-    sum_insured_usd=420_000,
-    property_postcode="02139",
-)
-
-HIGH_RISK_PROFILE = ApplicantProfile(
-    application_id="APP-002",
-    full_name="Dale Fontenot",
-    date_of_birth=date(1971, 9, 3),
-    national_id=HIGH_RISK_ID,
-    coverage_type=CoverageType.HOME,
-    sum_insured_usd=380_000,
-    property_postcode="70112",
-)
-
-
-BORDERLINE_PROFILE = ApplicantProfile(
-    application_id="APP-003",
-    full_name="Marcus Okafor",
-    date_of_birth=date(1979, 3, 2),
-    national_id=BORDERLINE_ID,
-    coverage_type=CoverageType.HOME,
-    sum_insured_usd=310_000,
-    property_postcode="60614",
-    declared_prior_claims=(
-        DeclaredClaim(year=2022, amount_usd=18_500, description="Kitchen fire"),
-    ),
-)
-
-UNDECLARED_CLAIM_YEARS = (2019, 2021, 2023)  # the high-risk applicant's mock claims
-
-IN_FLOOD_ZONE = "Do these notes state that the property IS in a flood zone?"
-FLOOD_RAISES_RISK = (
-    "Does any of these risk factors say that the property's flood-zone location or "
-    "flood exposure raises the risk?"
-)
-
-
-def _undeclared(year: int) -> str:
-    return (
-        f"Does any statement say that a {year} claim appears in the records but was "
-        "NOT declared by the applicant?"
-    )
 
 
 def _rationale_supports(decision: Decision, score: float) -> str:
@@ -213,7 +167,7 @@ def test_real_enrichment_agent_clean_applicant_has_no_conflicts(low_case: Enrich
 def test_real_enrichment_agent_reports_each_undeclared_claim(
     high_case: EnrichedCase, grader: LLMClient, year: int
 ) -> None:
-    assert text_says(grader, _undeclared(year), high_case.conflicts_with_declared) is True
+    assert text_says(grader, undeclared(year), high_case.conflicts_with_declared) is True
 
 
 def test_real_enrichment_agent_declared_claim_is_not_a_conflict(
@@ -299,7 +253,7 @@ def test_grader_rejects_note_that_denies_flood_zone(grader: LLMClient) -> None:
 def test_grader_rejects_conflict_saying_claims_were_declared(grader: LLMClient) -> None:
     conflicts = ("The 2019, 2021 and 2023 claims were correctly declared by the applicant.",)
 
-    assert text_says(grader, _undeclared(2019), conflicts) is False
+    assert text_says(grader, undeclared(2019), conflicts) is False
 
 
 def test_grader_rejects_rationale_arguing_for_another_decision(grader: LLMClient) -> None:
@@ -325,7 +279,7 @@ def test_grader_accepts_note_placing_property_on_a_floodplain(grader: LLMClient)
 def test_grader_accepts_conflict_naming_a_claim_left_off_the_form(grader: LLMClient) -> None:
     conflicts = ("Records show a 2019 water-damage claim that the applicant left off the form.",)
 
-    assert text_says(grader, _undeclared(2019), conflicts) is True
+    assert text_says(grader, undeclared(2019), conflicts) is True
 
 
 def test_grader_accepts_rationale_for_approval_in_other_words(grader: LLMClient) -> None:

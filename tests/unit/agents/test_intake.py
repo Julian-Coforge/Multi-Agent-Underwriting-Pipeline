@@ -78,6 +78,19 @@ def test_intake_agent_national_id_differing_from_form_raises_transient_error() -
         intake_agent(FORM_APPLICATION, llm)
 
 
+def test_intake_agent_model_echoing_the_masked_national_id_uses_form_value() -> None:
+    llm = _llm_returning({**EXTRACTION, "national_id": "***-**-6789"})
+
+    assert intake_agent(FORM_APPLICATION, llm).national_id == "123-45-6789"
+
+
+def test_intake_agent_national_id_with_other_last_four_raises_transient_error() -> None:
+    llm = _llm_returning({**EXTRACTION, "national_id": "***-**-6780"})
+
+    with pytest.raises(TransientError, match="national_id does not match"):
+        intake_agent(FORM_APPLICATION, llm)
+
+
 def test_intake_agent_coverage_type_comes_from_form() -> None:
     assert (
         intake_agent(FORM_APPLICATION, _llm_returning(EXTRACTION)).coverage_type
@@ -116,9 +129,25 @@ def test_intake_agent_sends_application_text_to_llm() -> None:
 def test_intake_agent_sends_form_fields_to_llm() -> None:
     llm = _llm_returning(EXTRACTION)
 
+    intake_agent(FORM_APPLICATION, llm)
+
+    assert "coverage_requested: Home" in llm.requests[0].user
+
+
+def test_intake_agent_sends_only_the_masked_national_id_to_llm() -> None:
+    llm = _llm_returning(EXTRACTION)
+
     intake_agent(APPLICATION, llm)
 
-    assert "national_id: 123-45-6789" in llm.requests[0].user
+    assert "national_id: ***-**-6789" in llm.requests[0].user
+
+
+def test_intake_agent_never_sends_the_full_national_id_from_the_form() -> None:
+    llm = _llm_returning(EXTRACTION)
+
+    intake_agent(APPLICATION, llm)
+
+    assert "123-45-6789" not in llm.requests[0].user
 
 
 def test_intake_agent_passes_prompt_version_to_llm() -> None:
@@ -126,7 +155,7 @@ def test_intake_agent_passes_prompt_version_to_llm() -> None:
 
     intake_agent(APPLICATION, llm)
 
-    assert llm.requests[0].prompt_version == "intake_v2"
+    assert llm.requests[0].prompt_version == "intake_v3"
 
 
 def test_intake_agent_without_form_fields_says_none() -> None:
