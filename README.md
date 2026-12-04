@@ -1,6 +1,6 @@
 # Multi-Agent Underwriting Pipeline
 
-A four-agent insurance underwriting pipeline: **intake → enrichment → risk scoring → recommendation**. Each agent makes one Claude call. The agents share state by explicit message passing ([ADR-0001](docs/adr/0001-state-pattern.md)). Every step is traced, and a failed step is retried and then escalated to a human underwriter.
+A four-agent insurance underwriting pipeline: **intake → enrichment → risk scoring → recommendation**. Each agent makes one Claude call (intake and enrichment can optionally fall back to Azure OpenAI if Anthropic cannot answer). The agents share state by explicit message passing ([ADR-0001](docs/adr/0001-state-pattern.md)). Every step is traced, and a failed step is retried and then escalated to a human underwriter.
 
 The project plan and milestones are in [docs/PLAN.md](docs/PLAN.md).
 
@@ -29,11 +29,12 @@ uw run --show-trace --trace-dir /tmp/uw --inject-fault risk_scoring=3 data/appli
 uw run --routing mixed --trace-dir traces/routing/mixed data/applications/app_001_low_risk.json
 uw compare traces/routing/all-opus traces/routing/mixed traces/routing/all-haiku
 uw run --show-trace --trace-dir /tmp/uw --fallback-model claude-haiku-5-5 --inject-fault enrichment=1 data/applications/app_001_low_risk.json
+ANTHROPIC_API_KEY=invalid uw run --show-trace --trace-dir /tmp/uw --fallback-model claude-haiku-5-5 --fallback-provider azure-openai data/applications/app_001_low_risk.json
 ```
 
 `--step intake` runs the intake agent alone and prints the extracted profile (national ID masked), the token counts and the cost.
 
-Without `--step` (or with `--step all`), the full pipeline runs: intake, enrichment, risk scoring and recommendation, ending with a decision of approve, deny or refer_to_human. `--step enrichment` runs only the first two. Every agent call is traced. `uw report traces` reads the traces and prints cost and latency per agent and per case, with the real-time vs batch verdict explained in [docs/cost-latency.md](docs/cost-latency.md). Each run appends its trace events to `traces/<application_id>.jsonl` (change with `--trace-dir`). A failing step is retried up to 3 times with backoff; if it still fails, the case is referred to a human with the failed step recorded, and no later agent runs. `--inject-fault STEP=N` makes the first N model calls for a step fail, to show this (N=2 recovers, N=3 escalates). `--show-trace` also prints the trace as a table: agent, status, duration, tokens, cost, and the masked input and output of each step. `--routing mixed` runs intake and enrichment on Claude Haiku 5.5 and the other two agents on Claude Opus 5.5 (`all-opus` and `all-haiku` are the comparison points, and `--model STEP=MODEL` overrides one agent); `uw compare` compares the configurations, as described in [docs/model-routing.md](docs/model-routing.md). `--fallback-model MODEL` adds a model fallback: if an agent's planned model times out, is rate limited or overloaded, the same request goes to MODEL in the same attempt, and the trace shows a `fallback:` line naming the model that failed and why. It is off by default.
+Without `--step` (or with `--step all`), the full pipeline runs: intake, enrichment, risk scoring and recommendation, ending with a decision of approve, deny or refer_to_human. `--step enrichment` runs only the first two. Every agent call is traced. `uw report traces` reads the traces and prints cost and latency per agent and per case, with the real-time vs batch verdict explained in [docs/cost-latency.md](docs/cost-latency.md). Each run appends its trace events to `traces/<application_id>.jsonl` (change with `--trace-dir`). A failing step is retried up to 3 times with backoff; if it still fails, the case is referred to a human with the failed step recorded, and no later agent runs. `--inject-fault STEP=N` makes the first N model calls for a step fail, to show this (N=2 recovers, N=3 escalates). `--show-trace` also prints the trace as a table: agent, status, duration, tokens, cost, and the masked input and output of each step. `--routing mixed` runs intake and enrichment on Claude Haiku 5.5 and the other two agents on Claude Opus 5.5 (`all-opus` and `all-haiku` are the comparison points, and `--model STEP=MODEL` overrides one agent); `uw compare` compares the configurations, as described in [docs/model-routing.md](docs/model-routing.md). `--fallback-model MODEL` adds a model fallback: if an agent's planned model times out, is rate limited or overloaded, the same request goes to MODEL in the same attempt, and the trace shows a `fallback:` line naming the model that failed and why. It is off by default. `--fallback-provider azure-openai` adds a provider fallback for intake and enrichment: if Anthropic as a whole cannot answer (both Claude models failed, or the key, access or budget is rejected), the same request goes to an Azure OpenAI deployment configured by the `AZURE_OPENAI_*` variables in `.env` (see `.env.example`). Risk scoring and recommendation never fall back. The second example above shows it with a deliberately invalid Anthropic key.
 
 ## Checks
 
@@ -55,7 +56,7 @@ pip-audit --skip-editable
 | `src/underwriting/ports.py` | Protocols for every external dependency (LLM, clock, sleeper, data sources). |
 | `src/underwriting/agents/` | The agents: typed message in, typed message out, LLM injected. |
 | `src/underwriting/prompts/` | Versioned prompts and output schemas. |
-| `src/underwriting/adapters/` | Edge code. `anthropic_llm.py` is the only module that imports the Anthropic SDK. |
+| `src/underwriting/adapters/` | Edge code. `anthropic_llm.py` is the only module that imports the Anthropic SDK; `azure_openai_llm.py` is the only one that imports the OpenAI SDK. |
 | `src/underwriting/pipeline/` | The orchestrator: runs the agents in order and traces each call. |
 | `src/underwriting/observability/` | Trace schema, tracer and renderer, pricing, usage recording and identifier masking. |
 | `src/underwriting/cli.py` | `uw` entry point, the only place real dependencies are wired. |

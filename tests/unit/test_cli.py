@@ -2,12 +2,21 @@
 
 import io
 import json
+from collections.abc import Callable
 from pathlib import Path
 
 import pytest
 
-from tests.fakes import FAKE_MODEL, FakeClock, RecordingSleeper, ReplyByStepLLM, ScriptedLLM
+from tests.fakes import (
+    FAKE_MODEL,
+    FakeClock,
+    RecordingSleeper,
+    ReplyByStepLLM,
+    ScriptedLLM,
+    UnavailableLLM,
+)
 from tests.samples import ENRICHMENT_REPLY, RECOMMENDATION_REPLY, RISK_REPLY
+from underwriting.adapters.azure_openai_llm import AzureOpenAISettings
 from underwriting.cli import (
     EXIT_OK,
     EXIT_PERMANENT_FAILURE,
@@ -452,6 +461,127 @@ def test_main_intake_step_with_fallback_uses_the_planned_model(tmp_path: Path) -
 def test_main_unpriced_fallback_model_is_usage_error(tmp_path: Path) -> None:
     with pytest.raises(SystemExit):
         _run_routed(tmp_path, "--fallback-model", "claude-unknown-1")
+
+
+# ---------- provider fallback (M14) ----------
+AZURE_MODEL = "gpt-4.1-mini"
+PROVIDER_FALLBACK = ("--fallback-provider", "azure-openai")
+
+
+def _azure_settings(model: str = AZURE_MODEL) -> AzureOpenAISettings:
+    return AzureOpenAISettings(
+        endpoint="https://example.openai.azure.com",
+        api_key="test-key",
+        deployment="uw-fallback",
+        api_version="2024-10-21",
+        model=model,
+    )
+
+
+def _missing_azure_settings() -> AzureOpenAISettings:
+    raise ValueError("missing environment variable(s): AZURE_OPENAI_API_KEY")
+
+
+def _run_with_outage(
+    tmp_path: Path,
+    *flags: str,
+    settings: Callable[[], AzureOpenAISettings] = _azure_settings,
+    anthropic_down: bool = True,
+) -> tuple[int, str]:
+    """Run the CLI with every Claude call rejected (when ``anthropic_down``)."""
+    out = io.StringIO()
+    argv = ["run", "--trace-dir", str(tmp_path / "traces"), *flags]
+
+    def claude(model: str, _timeout: float) -> LLMClient:
+        return UnavailableLLM() if anthropic_down else ReplyByStepLLM(REPLIES_BY_STEP, model=model)
+
+    code = main(
+        [*argv, str(_write_application(tmp_path))],
+        llm_factory=claude,
+        out=out,
+        clock=FakeClock(),
+        new_trace_id=lambda: "trace-1",
+        sleeper=RecordingSleeper(),
+        default_model=lambda: FAKE_MODEL,
+        azure_settings=settings,
+        azure_llm_factory=lambda s, _timeout: ReplyByStepLLM(REPLIES_BY_STEP, model=s.model),
+    )
+    return code, out.getvalue()
+
+
+def test_main_provider_fallback_answers_intake_and_enrichment(tmp_path: Path) -> None:
+    _run_with_outage(tmp_path, *PROVIDER_FALLBACK)
+
+    assert _traced_models(tmp_path)[:2] == [AZURE_MODEL, AZURE_MODEL]
+
+
+def test_main_provider_fallback_still_refers_risk_scoring_to_a_human(tmp_path: Path) -> None:
+    output = _run_with_outage(tmp_path, *PROVIDER_FALLBACK)[1]
+
+    assert '"decision": "refer_to_human"' in output
+
+
+def test_main_provider_fallback_reason_is_shown_in_the_trace(tmp_path: Path) -> None:
+    output = _run_with_outage(tmp_path, *PROVIDER_FALLBACK, "--show-trace")[1]
+
+    assert "fallback: Anthropic failed: AuthenticationError" in output
+
+
+def test_main_provider_fallback_enrichment_step_succeeds(tmp_path: Path) -> None:
+    code = _run_with_outage(tmp_path, "--step", "enrichment", *PROVIDER_FALLBACK)[0]
+
+    assert code == EXIT_OK
+
+
+def test_main_provider_fallback_layers_after_the_model_fallback(tmp_path: Path) -> None:
+    _run_with_outage(tmp_path, *PROVIDER_FALLBACK, *FALLBACK)
+
+    assert _traced_models(tmp_path)[:2] == [AZURE_MODEL, AZURE_MODEL]
+
+
+def test_main_provider_fallback_unused_while_anthropic_answers(tmp_path: Path) -> None:
+    _run_with_outage(tmp_path, *PROVIDER_FALLBACK, anthropic_down=False)
+
+    assert AZURE_MODEL not in _traced_models(tmp_path)
+
+
+def test_main_provider_fallback_takes_an_injected_fault_on_the_planned_model(
+    tmp_path: Path,
+) -> None:
+    _run_with_outage(
+        tmp_path, *PROVIDER_FALLBACK, "--inject-fault", "intake=1", anthropic_down=False
+    )
+
+    assert _traced_models(tmp_path)[0] == AZURE_MODEL
+
+
+def test_main_prints_the_provider_fallback(tmp_path: Path) -> None:
+    output = _run_with_outage(tmp_path, *PROVIDER_FALLBACK)[1]
+
+    assert "provider fallback  azure-openai (gpt-4.1-mini, deployment uw-fallback)" in output
+
+
+def test_main_without_provider_fallback_never_reads_azure_settings(tmp_path: Path) -> None:
+    code = _run_with_outage(tmp_path, settings=_missing_azure_settings, anthropic_down=False)[0]
+
+    assert code == EXIT_OK
+
+
+def test_main_provider_fallback_missing_settings_is_usage_error(tmp_path: Path) -> None:
+    with pytest.raises(SystemExit):
+        _run_with_outage(tmp_path, *PROVIDER_FALLBACK, settings=_missing_azure_settings)
+
+
+def test_main_provider_fallback_unpriced_model_is_usage_error(tmp_path: Path) -> None:
+    with pytest.raises(SystemExit):
+        _run_with_outage(
+            tmp_path, *PROVIDER_FALLBACK, settings=lambda: _azure_settings("gpt-unknown")
+        )
+
+
+def test_main_unknown_fallback_provider_is_usage_error(tmp_path: Path) -> None:
+    with pytest.raises(SystemExit):
+        _run_with_outage(tmp_path, "--fallback-provider", "gemini")
 
 
 # ---------- compare (M9) ----------

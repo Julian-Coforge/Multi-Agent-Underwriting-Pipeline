@@ -92,6 +92,16 @@ Opus times out once on enrichment (an injected fault), Haiku answers, and the ca
 
 Fallback is off by default, and risk scoring and recommendation never fall back. The comparison above found Haiku not trusted for the judgement steps (0.45 against 0.50 on the borderline case, next to the 0.4 edge), so letting it score or decide whenever Opus has a transient failure would contradict that finding. A transient failure there is retried on Opus and then referred to a human. Intake and enrichment are the steps the mixed preset already runs on Haiku, so a fallback there trades nothing the comparison did not already accept. The trace makes every fallback visible to the human reviewer.
 
+### Provider fallback (M14)
+
+Both Claude models go through the same Anthropic account, so an outage, a rejected key or a spent budget defeats the model fallback. `--fallback-provider azure-openai` adds an Azure OpenAI deployment as the last fallback for the same two steps: it answers when both Claude models failed transiently, or at once when Anthropic rejects the account (`ProviderUnavailableError`).
+
+```bash
+ANTHROPIC_API_KEY=invalid uw run --show-trace --trace-dir /tmp/uw --fallback-model claude-haiku-5-5 --fallback-provider azure-openai data/applications/app_001_low_risk.json
+```
+
+With the invalid key, intake and enrichment are answered by Azure (their `fallback:` lines read "Anthropic failed: AuthenticationError ..."), and risk scoring fails once and is referred to a human, as the judgement steps never fall back. The Azure deployment should be a small model, for the same reason Haiku is the model fallback: these steps extract and summarise, they do not judge.
+
 ## Caveats
 
 - Three applications is a small sample. The figures show the order of magnitude only.

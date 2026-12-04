@@ -13,6 +13,9 @@ Usage:
     uw run --show-trace --request-timeout 0.001 <file>               (a real SDK timeout, escalates)
     uw run --show-trace --fallback-model claude-haiku-5-5 --inject-fault enrichment=1 <file>
                                        (Opus times out once, Haiku answers; no retry needed)
+    ANTHROPIC_API_KEY=invalid uw run --show-trace --fallback-provider azure-openai <file>
+                                       (Anthropic rejects the key; Azure OpenAI answers intake
+                                        and enrichment; risk scoring is referred to a human)
 """
 
 import argparse
@@ -24,6 +27,7 @@ from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any, TextIO, cast
 
+from underwriting.adapters.azure_openai_llm import AzureOpenAISettings
 from underwriting.adapters.fallback_llm import fallback_clients_by_step
 from underwriting.adapters.fault_injection import FaultInjectingLLM
 from underwriting.adapters.jsonl_trace_sink import JsonlTraceSink
@@ -56,6 +60,8 @@ DEFAULT_MODEL = "claude-opus-5-5"
 DEFAULT_EFFORT = "low"
 REQUEST_TIMEOUT_SECONDS = 60.0
 DEFAULT_TRACE_DIR = Path("traces")
+AZURE_OPENAI = "azure-openai"
+FALLBACK_PROVIDERS = (AZURE_OPENAI,)
 
 EXIT_OK = 0
 EXIT_PERMANENT_FAILURE = 2
@@ -183,21 +189,48 @@ def build_llm(
     return AnthropicLLM(client, model=model, effort=effort)
 
 
+def load_azure_settings() -> AzureOpenAISettings:  # pragma: no cover - reads the real .env
+    """Azure OpenAI provider-fallback settings from ``.env`` (``AZURE_OPENAI_*``)."""
+    from dotenv import load_dotenv
+
+    load_dotenv()
+    return AzureOpenAISettings.from_env(os.environ)
+
+
+def build_azure_openai_llm(
+    settings: AzureOpenAISettings, timeout_seconds: float = REQUEST_TIMEOUT_SECONDS
+) -> LLMClient:  # pragma: no cover - real network wiring
+    """One Azure OpenAI client for the provider fallback, with the same timeout as Claude's."""
+    import openai
+
+    from underwriting.adapters.azure_openai_llm import AzureOpenAILLM
+
+    client = openai.AzureOpenAI(
+        azure_endpoint=settings.endpoint,
+        api_key=settings.api_key,
+        api_version=settings.api_version,
+        max_retries=0,
+        timeout=timeout_seconds,
+    )
+    return AzureOpenAILLM(client, deployment=settings.deployment, model=settings.model)
+
+
 def build_pipeline_llm(
     plan: Mapping[str, str],
     client_for_model: Callable[[str], LLMClient],
     fallback_model: str | None,
     faults: Mapping[str, int],
+    provider_fallback: LLMClient | None = None,
 ) -> LLMClient:
-    """Wire routing, optional fallback and optional fault injection into one client.
+    """Wire routing, optional fallbacks and optional fault injection into one client.
 
     Without a fallback, injected faults wrap the routed client, as in M7: they cost
-    attempts and show retry then escalate. With a fallback, they hit only the planned
-    model, so on intake or enrichment the demo shows the fallback model stepping in
-    within the same attempt; on risk scoring or recommendation, which never fall back,
-    they still show retry then escalate.
+    attempts and show retry then escalate. With a fallback (a model, a provider or
+    both), they hit only the planned model, so on intake or enrichment the demo shows
+    the fallback stepping in within the same attempt; on risk scoring or
+    recommendation, which never fall back, they still show retry then escalate.
     """
-    if fallback_model is None:
+    if fallback_model is None and provider_fallback is None:
         routed = routed_llm(plan, client_for_model)
         return FaultInjectingLLM(routed, faults) if faults else routed
     primary_for_model = (
@@ -206,7 +239,9 @@ def build_pipeline_llm(
         else client_for_model
     )
     return ModelRoutingLLM(
-        fallback_clients_by_step(plan, primary_for_model, client_for_model, fallback_model)
+        fallback_clients_by_step(
+            plan, primary_for_model, client_for_model, fallback_model, provider_fallback
+        )
     )
 
 
@@ -299,6 +334,17 @@ def _parser() -> argparse.ArgumentParser:
             "handles the failure"
         ),
     )
+    run.add_argument(
+        "--fallback-provider",
+        choices=FALLBACK_PROVIDERS,
+        default=None,
+        help=(
+            "if Anthropic cannot answer intake or enrichment (both Claude models failed, or "
+            "the key, access or budget is rejected), send the same request to this provider "
+            "in the same attempt; configured by the AZURE_OPENAI_* variables in .env; risk "
+            "scoring and recommendation never fall back; default: no provider fallback"
+        ),
+    )
     report = commands.add_parser("report", help="cost and latency analysis from trace files")
     report.add_argument(
         "traces_dir", type=Path, nargs="?", default=DEFAULT_TRACE_DIR, help="folder of JSONL traces"
@@ -346,8 +392,11 @@ def main(
     new_trace_id: Callable[[], str] = lambda: str(uuid.uuid4()),
     sleeper: Sleeper | None = None,
     default_model: Callable[[], str] = configured_default_model,
+    azure_settings: Callable[[], AzureOpenAISettings] = load_azure_settings,
+    azure_llm_factory: Callable[[AzureOpenAISettings, float], LLMClient] = build_azure_openai_llm,
 ) -> int:
-    """Entry point. ``llm_factory(model, timeout)`` builds a client; tests pass a fake."""
+    """Entry point. ``llm_factory(model, timeout)`` builds a Claude client and
+    ``azure_llm_factory(settings, timeout)`` the provider fallback; tests pass fakes."""
     parser = _parser()
     args = parser.parse_args(argv)
     if args.command == "report":
@@ -362,21 +411,44 @@ def main(
         parser.error(str(error))
     if args.fallback_model is not None and not is_priced(args.fallback_model):
         parser.error(f"no price configured for fallback model {args.fallback_model!r}")
+    provider_settings: AzureOpenAISettings | None = None
+    if args.fallback_provider == AZURE_OPENAI:
+        try:
+            provider_settings = azure_settings()
+        except ValueError as error:
+            parser.error(f"--fallback-provider {AZURE_OPENAI}: {error}")
+        if not is_priced(provider_settings.model):
+            parser.error(
+                f"no price configured for Azure OpenAI model {provider_settings.model!r}; "
+                "set AZURE_OPENAI_MODEL to the model your deployment runs"
+            )
     application = load_application(args.application)
     print(f"models  {describe_routing(plan)}", file=out)
     if args.fallback_model is not None:
         print(f"fallback  {args.fallback_model}", file=out)
+    provider_fallback: LLMClient | None = None
+    if provider_settings is not None:
+        print(
+            f"provider fallback  {AZURE_OPENAI} ({provider_settings.model}, "
+            f"deployment {provider_settings.deployment})",
+            file=out,
+        )
+        provider_fallback = azure_llm_factory(provider_settings, args.request_timeout)
 
     def client_for_model(model: str) -> LLMClient:
         return llm_factory(model, args.request_timeout)
 
     if args.step == "intake":
-        intake_llm = build_pipeline_llm(plan, client_for_model, args.fallback_model, {})
+        intake_llm = build_pipeline_llm(
+            plan, client_for_model, args.fallback_model, {}, provider_fallback
+        )
         return run_intake(application, intake_llm, out)
 
     sink = JsonlTraceSink(args.trace_dir)
     tracer = Tracer(sink, clock or SystemClock(), new_trace_id(), application.application_id)
-    llm = build_pipeline_llm(plan, client_for_model, args.fallback_model, dict(args.inject_fault))
+    llm = build_pipeline_llm(
+        plan, client_for_model, args.fallback_model, dict(args.inject_fault), provider_fallback
+    )
     deps = PipelineDeps(
         llm=llm,
         credit_bureau=InMemoryCreditBureau(),

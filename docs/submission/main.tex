@@ -93,9 +93,10 @@
 Four agents (intake, enrichment, risk scoring, recommendation), each making one Claude call
 (Claude Opus 5.5, effort low), wired by explicit message passing in Python. Every agent attempt is
 traced to JSONL, transient failures are retried with backoff and then escalated to a human, and
-GitHub Actions runs format, lint, strict type checking, 804 tests at 100\% coverage and a dependency
+GitHub Actions runs format, lint, strict type checking, 916 tests at 100\% coverage and a dependency
 audit on every push. If the planned model fails transiently, an optional fallback model can answer in
-the same attempt.
+the same attempt, and if Anthropic as a whole cannot answer, an optional second provider (Azure
+OpenAI) can, for intake and enrichment only.
 
 \medskip
 \small
@@ -109,7 +110,7 @@ the same attempt.
 4 & Tracing & Tracer, trace event schema, tests, traced run \\
 5 & Three traced applications & Approve, deny and refer traces \\
 6 & Cost and latency & \texttt{uw report} output and the written analysis \\
-7 & Failure handling & Retry and escalation code, recovery and escalation runs, model fallback, tests \\
+7 & Failure handling & Retry and escalation code, recovery and escalation runs, model and provider fallback, tests \\
 8 & CI & Green GitHub Actions run and the workflow file \\
 \midrule
 9 & Extension: model routing & Haiku/Opus routing per agent, measured against all-Opus and all-Haiku \\
@@ -1590,7 +1591,7 @@ def run_case(application: RawApplication, deps: PipelineDeps, tracer: Tracer) ->
 \end{center}
 \end{landscape}
 
-\evidence{7g}{Claude adapter (\texttt{src/underwriting/adapters/anthropic\_llm.py}): the only module that imports the SDK. \texttt{classify\_sdk\_error} maps every SDK exception to transient or permanent, by type and then HTTP status. A 501 is permanent: the endpoint does not exist, so retrying cannot help.}
+\evidence{7g}{Claude adapter (\texttt{src/underwriting/adapters/anthropic\_llm.py}): the only module that imports the SDK. \texttt{classify\_sdk\_error} maps every SDK exception to transient or permanent, by type and then HTTP status. A 501 is permanent: the endpoint does not exist, so retrying cannot help. Errors that rule out the whole account (missing credentials, a rejected key, no permission, billing on hold, a spend limit) are \texttt{ProviderUnavailableError}, a kind of permanent error that only the provider fallback absorbs (see the end of this section).}
 \begin{lstlisting}[style=py]
 """Claude adapter: the only module that imports the Anthropic SDK.
 
@@ -1604,7 +1605,7 @@ from typing import Any, Literal
 
 import anthropic
 
-from underwriting.domain.errors import PermanentError, TransientError
+from underwriting.domain.errors import PermanentError, ProviderUnavailableError, TransientError
 from underwriting.ports import LLMRequest, LLMResponse
 
 Effort = Literal["low", "medium", "high", "xhigh", "max"]
@@ -1617,21 +1618,35 @@ _TRANSIENT_ERRORS: tuple[type[Exception], ...] = (
     anthropic.RetryableError,
 )
 _TRANSIENT_STATUSES = frozenset({408, 409, 429})  # request timeout, conflict, rate limit
-# A spend limit is reported as a 429 but does not clear within our backoff window,
-# and a 501 means the endpoint does not exist, so retrying cannot help.
-_PERMANENT_DESPITE_STATUS: tuple[type[Exception], ...] = (
+# A 501 means the endpoint does not exist, so retrying cannot help.
+_PERMANENT_DESPITE_STATUS: tuple[type[Exception], ...] = (anthropic.HTTPNotImplementedError,)
+# Our key or account cannot use Anthropic at all (M14): no credentials, a rejected key,
+# no permission, billing on hold or a spend limit (a 429 that does not clear within our
+# backoff window). Retrying cannot help, but another provider can still answer.
+_PROVIDER_UNAVAILABLE_ERRORS: tuple[type[Exception], ...] = (
+    anthropic.CredentialsError,
+    anthropic.AuthenticationError,
+    anthropic.PaymentRequiredError,
+    anthropic.PermissionDeniedError,
+    anthropic.OrganizationOnHoldError,
     anthropic.EnforcedSpendLimitReachedError,
     anthropic.ContractSpendLimitReachedError,
-    anthropic.HTTPNotImplementedError,
 )
+_PROVIDER_UNAVAILABLE_STATUSES = frozenset({401, 402, 403})
 
 
 def classify_sdk_error(error: Exception) -> type[TransientError] | type[PermanentError]:
     """Map any Anthropic SDK exception onto the pipeline's error taxonomy.
 
     Anything not known to be worth retrying is permanent, so no SDK error can
-    escape the retry policy unclassified and make the orchestrator raise.
+    escape the retry policy unclassified and make the orchestrator raise. A
+    permanent error that rules out the whole provider is ``ProviderUnavailableError``.
     """
+    if isinstance(error, _PROVIDER_UNAVAILABLE_ERRORS) or (
+        isinstance(error, anthropic.APIStatusError)
+        and error.status_code in _PROVIDER_UNAVAILABLE_STATUSES
+    ):
+        return ProviderUnavailableError
     if isinstance(error, _PERMANENT_DESPITE_STATUS):
         return PermanentError
     if isinstance(error, _TRANSIENT_ERRORS):
@@ -1688,10 +1703,10 @@ class AnthropicLLM:
         )
 \end{lstlisting}
 
-\evidence{7h}{Adapter tests (\texttt{tests/unit/adapters/test\_anthropic\_llm.py}). \texttt{EXPECTED\_SDK\_ERRORS} lists every error class the pinned SDK (\texttt{anthropic==2.16.0}) exports, with the status it is raised for and the category we expect; a class missing from the table fails the build, so an SDK upgrade cannot add an error nobody has classified. The excerpt shows the table and the two tests that enforce it; the same file also sends real SDK requests through a mock HTTP transport for each status code and a read timeout. Excerpt: line numbers match the file, and the full file is in the repository.}
+\evidence{7h}{Adapter tests (\texttt{tests/unit/adapters/test\_anthropic\_llm.py}). \texttt{EXPECTED\_SDK\_ERRORS} lists every error class the pinned SDK (\texttt{anthropic==2.16.0}) exports, with the status it is raised for and the category we expect (\texttt{U} is \texttt{ProviderUnavailableError}); a class missing from the table fails the build, so an SDK upgrade cannot add an error nobody has classified. The excerpt shows the table and the two tests that enforce it; the same file also sends real SDK requests through a mock HTTP transport for each status code and a read timeout. Excerpt: line numbers match the file, and the full file is in the repository.}
 \begin{lstlisting}[style=py, firstnumber=148]
 # ---------- every SDK error class has a reviewed classification ----------
-T, P = TransientError, PermanentError
+T, P, U = TransientError, PermanentError, ProviderUnavailableError
 
 # Every error class the pinned SDK exports, with the HTTP status the SDK raises it for
 # (None: not an HTTP error) and the category we expect. A class missing from this table
@@ -1704,30 +1719,32 @@ EXPECTED_SDK_ERRORS: dict[str, tuple[int | None, type[Exception]]] = {
     "APITimeoutError": (None, T),
     "APIResponseValidationError": (200, P),
     "APIWebhookValidationError": (None, P),
-    "CredentialsError": (None, P),
-    "IdentityTokenFileError": (None, P),
+    "CredentialsError": (None, U),
+    "IdentityTokenFileError": (None, U),
     "WorkloadIdentityError": (None, P),
     "RetryableError": (None, T),
     # generic status error: classified by its status
     "APIStatusError": (500, T),
-    # 4xx: the request or the account must change, so retrying cannot help
+    # 4xx: the request or the account must change, so retrying cannot help.
+    # U (ProviderUnavailableError): our key or account cannot use this provider at all,
+    # so no request to it can succeed, but another provider can still answer (M14).
     "BadRequestError": (400, P),
     "CMEKKeyDisabledError": (400, P),
     "CMEKKeyNetworkBlockedError": (400, P),
     "ClaudeCodeKeyCreatorNotMemberError": (400, P),
     "ClaudeCodeVersionTooOldError": (400, P),
-    "OrganizationOnHoldError": (400, P),
+    "OrganizationOnHoldError": (400, U),
     "OrganizationTypeNotSupportedError": (400, P),
     "ParentOrganizationRequiredError": (400, P),
     "RequestBodyEncodingInvalidError": (400, P),
     "RequestBodyEncodingUnsupportedError": (400, P),
     "WorkspaceHumanReviewDisabledError": (400, P),
-    "AuthenticationError": (401, P),
-    "PaymentRequiredError": (402, P),
-    "LinkedOrganizationBillingUnavailableError": (402, P),
-    "LinkedOrganizationSpendLimitReachedError": (402, P),
-    "PermissionDeniedError": (403, P),
-    "SandboxEgressRestrictedError": (403, P),
+    "AuthenticationError": (401, U),
+    "PaymentRequiredError": (402, U),
+    "LinkedOrganizationBillingUnavailableError": (402, U),
+    "LinkedOrganizationSpendLimitReachedError": (402, U),
+    "PermissionDeniedError": (403, U),
+    "SandboxEgressRestrictedError": (403, U),
     "NotFoundError": (404, P),
     "PreconditionFailedError": (412, P),
     "ContentTooLargeError": (413, P),
@@ -1741,9 +1758,9 @@ EXPECTED_SDK_ERRORS: dict[str, tuple[int | None, type[Exception]]] = {
     "ConflictError": (409, T),
     "RateLimitError": (429, T),
     "RampLimitExceededError": (429, T),
-    # 429s that do not clear within the backoff window
-    "EnforcedSpendLimitReachedError": (429, P),
-    "ContractSpendLimitReachedError": (429, P),
+    # 429s that do not clear within the backoff window: the account, not the request
+    "EnforcedSpendLimitReachedError": (429, U),
+    "ContractSpendLimitReachedError": (429, U),
     # 5xx: server-side and usually temporary
     "InternalServerError": (500, T),
     "HTTPNotImplementedError": (501, P),
@@ -1763,7 +1780,7 @@ SDK_ERROR_NAMES = {
 }
 \end{lstlisting}
 \excerptgap
-\begin{lstlisting}[style=py, firstnumber=246]
+\begin{lstlisting}[style=py, firstnumber=248]
 def test_every_sdk_error_class_has_an_expected_classification() -> None:
     unclassified = SDK_ERROR_NAMES - EXPECTED_SDK_ERRORS.keys()
 
@@ -1777,14 +1794,14 @@ def test_expected_classifications_name_only_real_sdk_errors() -> None:
 \end{lstlisting}
 
 \begin{landscape}
-\evidence{7i}{Adapter and failure-source tests passing: \texttt{pytest -v tests/unit/adapters/test\_anthropic\_llm.py tests/integration/test\_failure\_sources.py} (99 passed).}
+\evidence{7i}{Adapter and failure-source tests passing: \texttt{pytest -v tests/unit/adapters/test\_anthropic\_llm.py tests/integration/test\_failure\_sources.py} (100 passed).}
 \begin{center}
 \shot{07j_final.png}{0.74}
 \end{center}
 \end{landscape}
 
 \subsection*{Model fallback}
-A retry repeats the call on the same model. A model fallback sends it to a second model instead, inside the same attempt, and only for intake and enrichment. If the planned model raises a transient error (timeout, rate limit, overload or server error), \texttt{FallbackLLM} sends the same request to the fallback model and returns its answer, with no retry and no backoff. A permanent error is raised unchanged, because any model would fail the same request, and an unclassified exception is not absorbed. If the fallback also fails transiently, a transient error naming both goes to the retry policy, whose next attempt starts with the planned model again. Malformed output is still retried rather than sent to the fallback, because the agents validate output after the call returns.
+A retry repeats the call on the same model. A model fallback sends it to a second model instead, inside the same attempt, and only for intake and enrichment. If the planned model raises a transient error (timeout, rate limit, overload or server error), \texttt{FallbackLLM} sends the same request to the fallback model and returns its answer, with no retry and no backoff. A permanent error is raised unchanged, because any model would fail the same request, and an unclassified exception is not absorbed. A rejected key or a spend limit is not absorbed either: the fallback model uses the same Anthropic account and would be rejected too. If the fallback also fails transiently, a transient error naming both goes to the retry policy, whose next attempt starts with the planned model again. Malformed output is still retried rather than sent to the fallback, because the agents validate output after the call returns.
 
 Risk scoring and recommendation never fall back. Section 9 found Haiku not trusted for the judgement steps (it scored the borderline case 0.45 against Opus's 0.50, next to the 0.4 edge), so a transient failure there is retried on the planned model and then referred to a human, never answered by a weaker model. Intake (whose identity fields are checked against the form in code) and enrichment are the steps the mixed preset already runs on Haiku.
 
@@ -1798,9 +1815,273 @@ The fallback is off by default and turned on with \texttt{uw run --fallback-mode
 \end{landscape}
 
 \begin{landscape}
-\evidence{7k}{Fallback unit and integration tests passing: \texttt{pytest -v tests/unit/adapters/test\_fallback\_llm.py tests/integration/test\_model\_fallback.py} (33 passed), including risk scoring timing out with a fallback set: retried on Opus, then referred to a human.}
+\evidence{7k}{Fallback unit and integration tests passing: \texttt{pytest -v tests/unit/adapters/test\_fallback\_llm.py tests/integration/test\_model\_fallback.py} (56 passed), including risk scoring timing out with a fallback set: retried on Opus, then referred to a human, and the provider fallback tests below.}
 \begin{center}
 \shot{07o.png}{0.74}
+\end{center}
+\end{landscape}
+
+\subsection*{Provider fallback}
+The model fallback cannot help when the problem is the provider: an Anthropic outage, a rejected key or a spent budget fails Opus and Haiku alike, because both go through the same account. A second provider removes that single point of failure. \texttt{AzureOpenAILLM} implements the same \texttt{LLMClient} port against an Azure OpenAI deployment (Microsoft Foundry). It sends the same prompts with the same JSON schemas, in strict mode, and its output passes the same validation in the agents as Claude's, including the identity check against the submitted form at intake. It is the only module that imports the OpenAI SDK, and, as for the Claude adapter, a table test classifies every error class the pinned SDK (\texttt{openai==3.63.0}) exports.
+
+{\sloppy The provider fallback reuses \texttt{FallbackLLM}, with a wider set of errors it absorbs: transient errors and \texttt{ProviderUnavailableError}. It wraps the model fallback, so for intake and enrichment the order is: the planned Claude model, then the Claude fallback model on a transient failure, then Azure OpenAI when Anthropic as a whole cannot answer. A rejected Anthropic key skips Haiku and goes straight to Azure. A bad request or a refusal is still raised unchanged.\par}
+
+Risk scoring and recommendation still never fall back, to another model or another provider. During a full Anthropic outage the case is therefore still referred to a human, but the human receives a validated profile and the enriched records rather than a raw application, and the trace shows which provider produced each step: \texttt{model} names the Azure model and \texttt{fallback\_from} reads ``Anthropic failed: \ldots''. The fallback is off by default and turned on with \texttt{uw run --fallback-provider azure-openai}; it is configured by \texttt{AZURE\_OPENAI\_ENDPOINT}, \texttt{AZURE\_OPENAI\_API\_KEY}, \texttt{AZURE\_OPENAI\_DEPLOYMENT} and \texttt{AZURE\_OPENAI\_API\_VERSION}, and each Azure span is priced on the model the deployment runs. A missing setting or an unpriced model stops the run before any call is made.
+
+\evidence{7l}{Azure OpenAI adapter (\texttt{src/underwriting/adapters/azure\_openai\_llm.py}): settings read from the environment (the key is never printed), the error classification, and one strict-schema Chat Completions call per request.}
+\begin{lstlisting}[style=py]
+"""Azure OpenAI adapter (M14): the only module that imports the OpenAI SDK.
+
+It serves as the provider fallback for intake and enrichment, so a failure of
+Anthropic as a whole (an outage, a rejected key, a spent budget) does not stop
+those steps. It turns an ``LLMRequest`` into one Chat Completions call with a
+strict JSON-schema response format, sent to an Azure OpenAI deployment, and turns
+the answer into our own ``LLMResponse``. SDK errors are mapped onto the pipeline's
+error taxonomy here, once, as the Claude adapter does for the Anthropic SDK.
+
+Chat Completions, not the newer Responses API, because structured outputs are
+generally available on it in the dated API version this project is configured with
+(``AZURE_OPENAI_API_VERSION``, default 2024-10-21).
+"""
+
+from collections.abc import Mapping
+from dataclasses import dataclass, field
+from typing import Any, Self
+from urllib.parse import urlsplit
+
+import openai
+
+from underwriting.domain.errors import PermanentError, ProviderUnavailableError, TransientError
+from underwriting.ports import LLMRequest, LLMResponse
+
+DEFAULT_API_VERSION = "2024-10-21"
+REQUIRED_ENV_VARS = ("AZURE_OPENAI_ENDPOINT", "AZURE_OPENAI_API_KEY", "AZURE_OPENAI_DEPLOYMENT")
+
+# Retryable by our own policy: the same request may succeed on another attempt.
+_TRANSIENT_STATUSES = frozenset({408, 409, 429})  # request timeout, conflict, rate limit
+# Our key or account cannot use this provider at all.
+_PROVIDER_UNAVAILABLE_STATUSES = frozenset({401, 403})
+# A 429 with this code is an exhausted quota, which does not clear within our backoff.
+_EXHAUSTED_QUOTA_CODE = "insufficient_quota"
+
+
+def resource_url(endpoint: str) -> str:
+    """Trim an endpoint to its resource URL (``https://<resource>.<domain>/``).
+
+    The Foundry portal shows full request URLs (``.../openai/v1/responses``,
+    ``.../openai/deployments/<name>/chat/completions?api-version=...``). The SDK adds
+    its own path, so a pasted path would make every call a 404. Raises ``ValueError``
+    when there is no scheme and host to keep.
+    """
+    parts = urlsplit(endpoint)
+    if not parts.scheme or not parts.netloc:
+        raise ValueError("AZURE_OPENAI_ENDPOINT must be a URL such as https://<resource>...")
+    return f"{parts.scheme}://{parts.netloc}/"
+
+
+@dataclass(frozen=True, slots=True)
+class AzureOpenAISettings:
+    """Where the fallback deployment is and how to price it. The key is never printed.
+
+    ``model`` is the model the deployment runs (``gpt-4.1-mini``), used to price each
+    call; it defaults to the deployment name, which in Foundry is often the same.
+    """
+
+    endpoint: str
+    api_key: str = field(repr=False)
+    deployment: str
+    api_version: str
+    model: str
+
+    @classmethod
+    def from_env(cls, env: Mapping[str, str]) -> Self:
+        """Read the settings from environment variables; a blank value counts as missing.
+
+        Raises ``ValueError`` naming every missing variable, never any value.
+        """
+        values = {name: env.get(name, "").strip() for name in REQUIRED_ENV_VARS}
+        missing = [name for name, value in values.items() if not value]
+        if missing:
+            raise ValueError(f"missing environment variable(s): {', '.join(missing)}")
+        deployment = values["AZURE_OPENAI_DEPLOYMENT"]
+        return cls(
+            endpoint=resource_url(values["AZURE_OPENAI_ENDPOINT"]),
+            api_key=values["AZURE_OPENAI_API_KEY"],
+            deployment=deployment,
+            api_version=env.get("AZURE_OPENAI_API_VERSION", "").strip() or DEFAULT_API_VERSION,
+            model=env.get("AZURE_OPENAI_MODEL", "").strip() or deployment,
+        )
+
+
+def classify_openai_error(error: Exception) -> type[TransientError] | type[PermanentError]:
+    """Map any OpenAI SDK exception onto the pipeline's error taxonomy.
+
+    Anything not known to be worth retrying is permanent, so no SDK error can escape
+    the retry policy unclassified. A permanent error that rules out the whole
+    provider is ``ProviderUnavailableError``.
+    """
+    if isinstance(error, openai.APIConnectionError):  # includes APITimeoutError
+        return TransientError
+    if not isinstance(error, openai.APIStatusError):
+        return PermanentError
+    if error.status_code in _PROVIDER_UNAVAILABLE_STATUSES or (
+        error.status_code == 429 and error.code == _EXHAUSTED_QUOTA_CODE
+    ):
+        return ProviderUnavailableError
+    if error.status_code in _TRANSIENT_STATUSES or error.status_code >= 500:
+        return TransientError
+    return PermanentError
+
+
+class AzureOpenAILLM:
+    """``LLMClient`` backed by an Azure OpenAI deployment.
+
+    The client should be built with ``max_retries=0``: retries belong to the
+    pipeline's retry policy so that every attempt is visible in the trace. The
+    response reports ``model`` (the configured model), so the trace and the cost
+    report price it with the same name the CLI checked at start-up.
+    """
+
+    def __init__(self, client: openai.AzureOpenAI, deployment: str, model: str) -> None:
+        self._client = client
+        self._deployment = deployment
+        self._model = model
+
+    def complete(self, request: LLMRequest) -> LLMResponse:
+        response_format: Any = {
+            "type": "json_schema",
+            "json_schema": {
+                "name": request.prompt_version,
+                "schema": request.output_schema,
+                "strict": True,
+            },
+        }
+        try:
+            completion = self._client.chat.completions.create(
+                model=self._deployment,
+                messages=[
+                    {"role": "system", "content": request.system},
+                    {"role": "user", "content": request.user},
+                ],
+                response_format=response_format,
+                max_completion_tokens=request.max_tokens,
+            )
+        except openai.OpenAIError as error:
+            raise classify_openai_error(error)(f"{type(error).__name__}: {error}") from error
+
+        if not completion.choices:
+            raise TransientError("Azure OpenAI response had no choices")
+        choice = completion.choices[0]
+        if choice.message.refusal:
+            raise PermanentError("Azure OpenAI model refused the request")
+        if choice.finish_reason in ("length", "content_filter"):
+            raise PermanentError(
+                f"Azure OpenAI stopped early: finish_reason={choice.finish_reason}"
+            )
+        if choice.message.content is None:
+            raise TransientError("Azure OpenAI response had no content")
+        if completion.usage is None:
+            raise TransientError("Azure OpenAI response had no usage, so its cost is unknown")
+
+        return LLMResponse(
+            content=choice.message.content,
+            input_tokens=completion.usage.prompt_tokens,
+            output_tokens=completion.usage.completion_tokens,
+            model=self._model,
+        )
+\end{lstlisting}
+
+\evidence{7m}{Layering the two fallbacks (\texttt{src/underwriting/adapters/fallback\_llm.py}): \texttt{FallbackLLM} absorbs only the errors it is given, and \texttt{fallback\_clients\_by\_step} wraps intake and enrichment first with the model fallback, then with the provider fallback. Excerpt: line numbers match the file, and the full file is in the repository.}
+\begin{lstlisting}[style=py, firstnumber=52]
+# What each kind of fallback absorbs. A same-provider model fallback cannot help when
+# the provider rejects the account, so it absorbs transient failures only.
+TRANSIENT_FAILURES: tuple[type[UnderwritingError], ...] = (TransientError,)
+PROVIDER_FAILURES: tuple[type[UnderwritingError], ...] = (TransientError, ProviderUnavailableError)
+
+PRIMARY_PROVIDER = "Anthropic"
+
+
+class FallbackLLM:
+    """Send the request to ``fallback`` when ``primary`` fails with an ``absorbs`` error.
+
+    ``primary_model`` names what failed in the trace's ``fallback_from`` text: a model
+    for the model fallback, a provider for the provider fallback.
+    """
+
+    def __init__(
+        self,
+        primary: LLMClient,
+        primary_model: str,
+        fallback: LLMClient,
+        absorbs: tuple[type[UnderwritingError], ...] = TRANSIENT_FAILURES,
+    ) -> None:
+        self._primary = primary
+        self._primary_model = primary_model
+        self._fallback = fallback
+        self._absorbs = absorbs
+
+    def complete(self, request: LLMRequest) -> LLMResponse:
+        try:
+            return self._primary.complete(request)
+        except self._absorbs as primary_error:
+            reason = f"{self._primary_model} failed: {primary_error}"
+            try:
+                response = self._fallback.complete(request)
+            except TransientError as fallback_error:
+                raise TransientError(
+                    f"{reason}; fallback also failed: {fallback_error}"
+                ) from fallback_error
+            return dataclasses.replace(response, fallback_from=reason)
+\end{lstlisting}
+\excerptgap
+\begin{lstlisting}[style=py, firstnumber=96]
+def fallback_clients_by_step(
+    plan: Mapping[str, str],
+    primary_for_model: Callable[[str], LLMClient],
+    fallback_for_model: Callable[[str], LLMClient],
+    fallback_model: str | None,
+    provider_fallback: LLMClient | None = None,
+) -> dict[str, LLMClient]:
+    """Give each planned step its client, with fallback only for ``FALLBACK_STEPS``.
+
+    Pass the result to ``ModelRoutingLLM``. Steps planned on the same model share
+    one primary client. A fallback step already planned on the fallback model gets
+    no model fallback: falling back to the same model would only repeat the call.
+    ``primary_for_model`` and ``fallback_for_model`` are separate so a demo can inject
+    faults into the planned model while the fallback stays healthy.
+
+    ``fallback_model`` (M13, same provider) and ``provider_fallback`` (M14, another
+    provider) are each optional; with both, the provider fallback wraps the model
+    fallback, so it is tried only after both Claude models have failed, or at once
+    when Anthropic rejects the account.
+    """
+    primaries = {model: primary_for_model(model) for model in dict.fromkeys(plan.values())}
+    fallback = fallback_for_model(fallback_model) if fallback_model is not None else None
+    clients: dict[str, LLMClient] = {}
+    for step, model in plan.items():
+        client = primaries[model]
+        if step in FALLBACK_STEPS:
+            if fallback is not None and model != fallback_model:
+                client = FallbackLLM(client, model, fallback)
+            if provider_fallback is not None:
+                client = FallbackLLM(
+                    client, PRIMARY_PROVIDER, provider_fallback, absorbs=PROVIDER_FAILURES
+                )
+        clients[step] = client
+    return clients
+\end{lstlisting}
+
+\begin{landscape}
+\evidence{7n}{Provider fallback against a real provider failure: \texttt{ANTHROPIC\_API\_KEY=invalid uw run --show-trace --trace-dir /tmp/uw --fallback-model claude-haiku-5-5 --fallback-provider azure-openai data/applications/app\_001\_low\_risk.json}. Anthropic rejects the key, so Haiku is skipped and Azure OpenAI answers intake and enrichment (the \texttt{fallback:} lines). Risk scoring is not answered by Azure: the rejected key is a permanent error, so it fails once, without a retry, and the case is referred to a human.}
+\begin{center}
+\shot{07p.png}{0.74}
+\end{center}
+\end{landscape}
+
+\begin{landscape}
+\evidence{7o}{Azure OpenAI adapter tests passing: \texttt{pytest -v tests/unit/adapters/test\_azure\_openai\_llm.py} (64 passed): request shape, refusals and early stops, every SDK error class, real SDK requests through a mock HTTP transport, and the settings.}
+\begin{center}
+\shot{07q.png}{0.74}
 \end{center}
 \end{landscape}
 
@@ -1810,7 +2091,7 @@ The fallback is off by default and turned on with \texttt{uw run --fallback-mode
 \section{Continuous integration}
 GitHub Actions runs on every push and pull request. No step calls a paid API.
 
-\evidence{8a}{Green run of the final commit on \texttt{main}, on Python 3.12 and 3.14, with the test step expanded: format check, lint, \texttt{mypy --strict}, 804 tests at 100\% coverage (gate 90\%), and \texttt{pip-audit}. The Anthropic SDK is pinned to 2.16.0, so local and CI runs use the same SDK and the same test count.}
+\evidence{8a}{Green run of the final commit on \texttt{main}, on Python 3.12 and 3.14, with the test step expanded: format check, lint, \texttt{mypy --strict}, 916 tests at 100\% coverage (gate 90\%), and \texttt{pip-audit}. The Anthropic SDK is pinned to 2.16.0 and the OpenAI SDK to 3.63.0, so local and CI runs use the same SDKs and the same test count.}
 \begin{center}
 \shot{08a_v3.png}{0.55}
 

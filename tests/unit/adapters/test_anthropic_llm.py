@@ -9,7 +9,7 @@ import httpx2
 import pytest
 
 from underwriting.adapters.anthropic_llm import AnthropicLLM, classify_sdk_error
-from underwriting.domain.errors import PermanentError, TransientError
+from underwriting.domain.errors import PermanentError, ProviderUnavailableError, TransientError
 from underwriting.ports import LLMRequest, LLMResponse
 
 REQUEST = LLMRequest(
@@ -146,7 +146,7 @@ def test_complete_without_text_block_raises_transient_error() -> None:
 
 
 # ---------- every SDK error class has a reviewed classification ----------
-T, P = TransientError, PermanentError
+T, P, U = TransientError, PermanentError, ProviderUnavailableError
 
 # Every error class the pinned SDK exports, with the HTTP status the SDK raises it for
 # (None: not an HTTP error) and the category we expect. A class missing from this table
@@ -159,30 +159,32 @@ EXPECTED_SDK_ERRORS: dict[str, tuple[int | None, type[Exception]]] = {
     "APITimeoutError": (None, T),
     "APIResponseValidationError": (200, P),
     "APIWebhookValidationError": (None, P),
-    "CredentialsError": (None, P),
-    "IdentityTokenFileError": (None, P),
+    "CredentialsError": (None, U),
+    "IdentityTokenFileError": (None, U),
     "WorkloadIdentityError": (None, P),
     "RetryableError": (None, T),
     # generic status error: classified by its status
     "APIStatusError": (500, T),
-    # 4xx: the request or the account must change, so retrying cannot help
+    # 4xx: the request or the account must change, so retrying cannot help.
+    # U (ProviderUnavailableError): our key or account cannot use this provider at all,
+    # so no request to it can succeed, but another provider can still answer (M14).
     "BadRequestError": (400, P),
     "CMEKKeyDisabledError": (400, P),
     "CMEKKeyNetworkBlockedError": (400, P),
     "ClaudeCodeKeyCreatorNotMemberError": (400, P),
     "ClaudeCodeVersionTooOldError": (400, P),
-    "OrganizationOnHoldError": (400, P),
+    "OrganizationOnHoldError": (400, U),
     "OrganizationTypeNotSupportedError": (400, P),
     "ParentOrganizationRequiredError": (400, P),
     "RequestBodyEncodingInvalidError": (400, P),
     "RequestBodyEncodingUnsupportedError": (400, P),
     "WorkspaceHumanReviewDisabledError": (400, P),
-    "AuthenticationError": (401, P),
-    "PaymentRequiredError": (402, P),
-    "LinkedOrganizationBillingUnavailableError": (402, P),
-    "LinkedOrganizationSpendLimitReachedError": (402, P),
-    "PermissionDeniedError": (403, P),
-    "SandboxEgressRestrictedError": (403, P),
+    "AuthenticationError": (401, U),
+    "PaymentRequiredError": (402, U),
+    "LinkedOrganizationBillingUnavailableError": (402, U),
+    "LinkedOrganizationSpendLimitReachedError": (402, U),
+    "PermissionDeniedError": (403, U),
+    "SandboxEgressRestrictedError": (403, U),
     "NotFoundError": (404, P),
     "PreconditionFailedError": (412, P),
     "ContentTooLargeError": (413, P),
@@ -196,9 +198,9 @@ EXPECTED_SDK_ERRORS: dict[str, tuple[int | None, type[Exception]]] = {
     "ConflictError": (409, T),
     "RateLimitError": (429, T),
     "RampLimitExceededError": (429, T),
-    # 429s that do not clear within the backoff window
-    "EnforcedSpendLimitReachedError": (429, P),
-    "ContractSpendLimitReachedError": (429, P),
+    # 429s that do not clear within the backoff window: the account, not the request
+    "EnforcedSpendLimitReachedError": (429, U),
+    "ContractSpendLimitReachedError": (429, U),
     # 5xx: server-side and usually temporary
     "InternalServerError": (500, T),
     "HTTPNotImplementedError": (501, P),
@@ -272,9 +274,9 @@ def test_classify_sdk_error_maps_sdk_error_to_expected_category(
 
 STATUS_CLASSIFICATION = [
     (400, PermanentError),
-    (401, PermanentError),
-    (402, PermanentError),
-    (403, PermanentError),
+    (401, ProviderUnavailableError),
+    (402, ProviderUnavailableError),
+    (403, ProviderUnavailableError),
     (404, PermanentError),
     (408, TransientError),
     (409, TransientError),
@@ -326,8 +328,14 @@ def test_complete_real_sdk_read_timeout_raises_transient_error() -> None:
         _sdk_over(_read_timeout).complete(REQUEST)
 
 
-def test_classify_sdk_error_spend_limit_is_permanent() -> None:
+def test_classify_sdk_error_spend_limit_means_provider_unavailable() -> None:
     error = _status_error(anthropic.EnforcedSpendLimitReachedError, 429)
+
+    assert classify_sdk_error(error) is ProviderUnavailableError
+
+
+def test_classify_sdk_error_bad_request_is_not_provider_unavailable() -> None:
+    error = _status_error(anthropic.BadRequestError, 400)
 
     assert classify_sdk_error(error) is PermanentError
 

@@ -4,7 +4,7 @@ from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
 
 from underwriting.adapters.mock_sources import InMemoryCreditBureau
-from underwriting.domain.errors import TransientError
+from underwriting.domain.errors import ProviderUnavailableError, TransientError
 from underwriting.domain.models import CreditReport, PropertyReport
 from underwriting.observability.trace_event import TraceEvent
 from underwriting.ports import LLMClient, LLMRequest, LLMResponse
@@ -160,3 +160,15 @@ class BrokenLLM:
 
     def complete(self, request: LLMRequest) -> LLMResponse:
         raise KeyError("unexpected_field")
+
+
+class UnavailableLLM:
+    """A provider that rejects every call, like one with a bad key or a spent budget."""
+
+    def __init__(self, reason: str = "AuthenticationError: invalid x-api-key") -> None:
+        self._reason = reason
+        self.calls = 0
+
+    def complete(self, request: LLMRequest) -> LLMResponse:
+        self.calls += 1
+        raise ProviderUnavailableError(self._reason)

@@ -4,6 +4,8 @@ This is a living document. It explains how the underwriting pipeline works, what
 
 **Current state (end of M8, submitted):** the full four-agent pipeline runs end to end with `uw run <file>`. Every agent call is traced to a JSONL file and an optional console table. Three sample applications, one per outcome, have committed traces in `traces/`, and `uw report` turns those traces into a cost and latency analysis ([cost-latency.md](cost-latency.md)). A failing step is retried with backoff (3 attempts, waits of 0.5 s then 1.0 s); if it still fails, the case is escalated: it is referred to a human with the failed step recorded, and no later agent runs.
 
+**Provider fallback (M14, after submission):** intake and enrichment can fall back to a second provider, Azure OpenAI, when Anthropic as a whole cannot answer: both Claude models failed, or Anthropic rejects the key, access or budget. `uw run --fallback-provider azure-openai` turns it on; it is configured by the `AZURE_OPENAI_*` variables in `.env`. Risk scoring and recommendation still never fall back.
+
 **Optional extra (M9, after submission):** each agent can run on its own model. `uw run --routing mixed` sends intake and enrichment to Claude Haiku 5.5 and keeps risk scoring and recommendation on Claude Opus 5.5; `--routing all-opus` and `--routing all-haiku` are the two comparison points, and `--model STEP=MODEL` overrides one agent. `uw compare` puts the three configurations side by side on cost, latency and decision agreement ([model-routing.md](model-routing.md)).
 
 ---
@@ -102,7 +104,7 @@ sequenceDiagram
 flowchart TB
     CLI[cli.py<br/>entry point and wiring] --> AG
     CLI --> AD
-    AD[adapters/<br/>Anthropic SDK, mock data] --> PO
+    AD[adapters/<br/>Anthropic SDK, Azure OpenAI SDK, mock data] --> PO
     AG[agents/] --> PO[ports.py<br/>Protocols]
     AG --> DO[domain/<br/>models, errors, policy]
     AG --> PR[prompts/]
@@ -115,7 +117,7 @@ flowchart TB
 
 - The **core** is `domain/`, `agents/` and later `pipeline/`. It never imports `adapters/`, `cli.py` or the `anthropic` SDK. `tests/test_style_guard.py` enforces this.
 - **Ports** (`ports.py`) are the only way the core knows about the outside world. The core asks for "something with a `complete()` method", not for Anthropic.
-- **Adapters** are the real implementations of ports. Only `adapters/anthropic_llm.py` imports `anthropic`.
+- **Adapters** are the real implementations of ports. Only `adapters/anthropic_llm.py` imports `anthropic`, and only `adapters/azure_openai_llm.py` imports `openai` (M14).
 - **`cli.py`** is the one place where real adapters are created and passed in (dependency injection).
 
 So any agent can be tested with fakes and no network, and the model vendor can change in one file.
@@ -128,8 +130,9 @@ So any agent can be tested with fakes and no network, and the model vendor can c
 |---|---|---|---|
 | `TransientError` | A retry may succeed | Timeout, connection error, 429, 5xx, invalid JSON, output that fails validation, a decision that breaks policy | Retry with backoff, then escalate to a human |
 | `PermanentError` | A retry cannot help | 4xx bad request, refusal, `max_tokens` cut-off, missing application fields, an applicant unknown to a data source | Escalate to a human at once |
+| `ProviderUnavailableError` (M14) | A `PermanentError`: the provider rejects our account, so no request to it can succeed | Missing or rejected API key (401), no permission (403), billing on hold or payment required (402), a spend limit or exhausted quota | Escalate at once, as any `PermanentError`, unless the provider fallback is on for that step: then the other provider answers |
 
-Both inherit from `UnderwritingError` (`domain/errors.py`).
+All inherit from `UnderwritingError` (`domain/errors.py`).
 
 ### Retry, then escalate (M7)
 
@@ -177,6 +180,33 @@ PermanentError from the planned model: raised unchanged, no fallback (any model 
 - With a fallback set, `--inject-fault` faults only the planned model, so the demo shows the fallback stepping in: `uw run --show-trace --fallback-model claude-haiku-5-5 --inject-fault enrichment=1 <file>`. A fault on risk scoring or recommendation still shows retry then escalate. Without a fallback, faults behave as in M7.
 - `--request-timeout` applies to both models, so `--request-timeout 0.001` with a fallback still escalates: the fallback times out too.
 
+### Provider fallback (M14)
+
+The model fallback goes through the same Anthropic account as the planned model, so a provider-level failure (an outage, a rejected key, a spent budget) defeats both Claude models. The provider fallback adds a second provider, Azure OpenAI, behind the same `LLMClient` port.
+
+```
+planned Claude model ──ok──────────────────────────▶ response
+   │ TransientError                │ ProviderUnavailableError (bad key, 402, 403, spend limit)
+   ▼                               │   (Haiku is skipped: same account, would be rejected too)
+fallback Claude model ──ok─────────┼──────────────▶ response (fallback_from = "<opus> failed: ...")
+   │ TransientError (both failed)  │
+   ▼                               ▼
+Azure OpenAI deployment ──ok───────────────────────▶ response (model = Azure model,
+   │                                                  fallback_from = "Anthropic failed: <error>")
+   │ TransientError
+   ▼
+TransientError naming both providers' errors ──▶ retry policy (next attempt starts with Claude again)
+
+PermanentError that is not provider-level (bad request, refusal): raised unchanged, no fallback
+```
+
+- Off by default. `uw run --fallback-provider azure-openai` turns it on for **intake and enrichment only**, the same `FALLBACK_STEPS` as M13. It works with or without `--fallback-model`; with both, Azure is tried last.
+- **Risk scoring and recommendation never fall back**, to another model or to another provider. During a full Anthropic outage the case is therefore still referred to a human, but the human receives a validated profile and the enriched records instead of a raw application, and the trace shows exactly which provider did what.
+- The outer layer is the same `FallbackLLM` class as M13, built with `absorbs=PROVIDER_FAILURES` (`TransientError`, `ProviderUnavailableError`). The inner model fallback keeps `absorbs=TRANSIENT_FAILURES`.
+- Azure's output goes through the same agent code as Claude's: JSON parsing, Pydantic validation, and for intake the national ID and coverage checked against the submitted form. Azure is called with the same prompts and the same JSON schemas, in strict mode.
+- Each Azure span is priced on `AZURE_OPENAI_MODEL` (the model the deployment runs; defaults to the deployment name). An unpriced model or a missing variable is a usage error before any call is made.
+- **Demo with a real provider failure:** `ANTHROPIC_API_KEY=invalid uw run --show-trace --fallback-provider azure-openai <file>`. Anthropic rejects the key (401, `ProviderUnavailableError`), Azure answers intake and enrichment, and risk scoring is referred to a human after one attempt (a permanent error is not retried). `--inject-fault intake=1` with the provider fallback also works: the fault hits only the planned Claude model.
+
 ---
 
 ## 4. File and function reference
@@ -186,7 +216,7 @@ PermanentError from the planned model: raised unchanged, no fallback (any model 
 | File | Contents |
 |---|---|
 | `models.py` | Every handoff message, as frozen Pydantic models with `extra="forbid"`. `RawApplication`, `DeclaredClaim`, `ApplicantProfile`, `CreditReport`, `ClaimRecord`, `PropertyReport`, `EnrichedCase`, `RiskAssessment`, `Recommendation`, `Escalation`, `CaseResult`. Enums `CoverageType` (home, auto, life) and `Decision` (approve, deny, refer_to_human). `CaseResult` enforces "exactly one of recommendation or escalation", and "an escalated case is always referred". |
-| `errors.py` | `UnderwritingError`, `TransientError`, `PermanentError` (see section 3), and `PolicyViolationError`, a `TransientError` for a decision that breaks the policy bands. |
+| `errors.py` | `UnderwritingError`, `TransientError`, `PermanentError` (see section 3), `PolicyViolationError`, a `TransientError` for a decision that breaks the policy bands, and `ProviderUnavailableError` (M14), a `PermanentError` for a provider that rejects our account. |
 | `policy.py` | `allowed_decisions(risk_score)` returns the decisions the policy allows. Below `APPROVE_BELOW` (0.4): approve or refer. From 0.4 to `DENY_ABOVE` (0.7): refer only. Above 0.7: deny or refer. Referral is always allowed. |
 
 ### `src/underwriting/steps.py` and `src/underwriting/model_routing.py` (M9)
@@ -236,9 +266,10 @@ There is one file per agent: `intake.py`, `enrichment.py`, `risk_scoring.py`, `r
 
 | File | Contents |
 |---|---|
-| `anthropic_llm.py` | `AnthropicLLM(client, model, effort="low")`. Its `complete()` calls `messages.create` with a JSON-schema output format and maps SDK exceptions to `TransientError` or `PermanentError`. The SDK's own retries are off (`max_retries=0`) so that our retry layer sees and traces every attempt. |
+| `anthropic_llm.py` | `AnthropicLLM(client, model, effort="low")`. Its `complete()` calls `messages.create` with a JSON-schema output format and maps SDK exceptions to `TransientError` or `PermanentError` (`classify_sdk_error`). Since M14, errors that rule out the whole account (credentials, 401, 402, 403, billing on hold, spend limits) map to `ProviderUnavailableError`. The SDK's own retries are off (`max_retries=0`) so that our retry layer sees and traces every attempt. |
+| `azure_openai_llm.py` | M14. `AzureOpenAILLM(client, deployment, model)`: `complete()` calls Chat Completions on an Azure OpenAI deployment with the request's JSON schema as a strict `response_format`, and returns our `LLMResponse` priced as `model`. A refusal, `length` or `content_filter` stop is a `PermanentError`; no content or no usage is a `TransientError`. `classify_openai_error` maps every OpenAI SDK error (timeout and connection, 408, 409, 429 and 5xx are transient; 401, 403 and an exhausted quota mean provider unavailable; the rest are permanent). `AzureOpenAISettings.from_env(env)` reads `AZURE_OPENAI_ENDPOINT`, `AZURE_OPENAI_API_KEY`, `AZURE_OPENAI_DEPLOYMENT`, `AZURE_OPENAI_API_VERSION` (default 2024-10-21) and `AZURE_OPENAI_MODEL` (default: the deployment name); it trims a pasted endpoint to the resource URL, names missing variables and never prints the key. |
 | `fault_injection.py` | `FaultInjectingLLM(inner, {step: n})` fails the first n calls for a step with a `TransientError` ("injected fault: simulated timeout"), before any request is sent. The step comes from `steps.step_of`. It wraps the model router, so faults and routing combine. Used by `--inject-fault` and the M7 tests. |
-| `fallback_llm.py` | `FallbackLLM(primary, primary_model, fallback)` (M13): on a `TransientError` from the planned model, sends the same request to the fallback model in the same attempt and returns its response with `fallback_from` set. A `PermanentError` or an unclassified exception from the planned model is raised unchanged; if the fallback also fails transiently, a `TransientError` naming both goes to the retry policy. `fallback_clients_by_step(plan, primary_for_model, fallback_for_model, fallback_model)` returns the client for each step, for `ModelRoutingLLM`: only `FALLBACK_STEPS` (intake, enrichment) are wrapped, and a step already planned on the fallback model is left unwrapped. |
+| `fallback_llm.py` | `FallbackLLM(primary, primary_model, fallback, absorbs=TRANSIENT_FAILURES)` (M13): on an `absorbs` error from the primary, sends the same request to the fallback in the same attempt and returns its response with `fallback_from` set. Other errors are raised unchanged; if the fallback also fails transiently, a `TransientError` naming both goes to the retry policy. M14 adds `PROVIDER_FAILURES` (`TransientError`, `ProviderUnavailableError`) for the provider fallback. `fallback_clients_by_step(plan, primary_for_model, fallback_for_model, fallback_model, provider_fallback=None)` returns the client for each step, for `ModelRoutingLLM`: only `FALLBACK_STEPS` (intake, enrichment) are wrapped, first with the model fallback (unless the step is already planned on it), then with the provider fallback around that. Either fallback can be `None`. |
 | `model_router.py` | `ModelRoutingLLM({step: client})` is one `LLMClient` that forwards each request to the client for its step (M9). It requires a client for every step. `routed_llm(plan, client_for_model)` builds it from a step-to-model plan with one client per distinct model, so an all-Opus plan opens one connection. Agents and the orchestrator are unchanged; the trace records the model that actually answered each span. |
 | `system_sleeper.py` | `SystemSleeper`: the real wait between retries (`time.sleep`). |
 | `jsonl_trace_sink.py` | `JsonlTraceSink(directory)`. `emit(event)` appends one JSON line to `<directory>/<case_id>.jsonl`; `path_for(case_id)` gives that path, and raises `ValueError` if it would resolve outside the directory (M12). It is append-only: re-running a case adds a new trace with a new `trace_id`. |
@@ -250,7 +281,7 @@ There is one file per agent: `intake.py`, `enrichment.py`, `risk_scoring.py`, `r
 | File | Contents |
 |---|---|
 | `masking.py` | `mask_identifier(value)` keeps the last 4 characters: `123-45-6789` becomes `***-**-6789`. |
-| `pricing.py` | `PRICES` per model, and `call_cost_usd(model, input_tokens, output_tokens)`. Dated or suffixed model IDs are priced as their base model. `is_priced(model)` lets routing reject an unpriced model up front (M9). |
+| `pricing.py` | `PRICES` per model, and `call_cost_usd(model, input_tokens, output_tokens)`. Dated or suffixed model IDs are priced as their base model. `is_priced(model)` lets routing reject an unpriced model up front (M9). M14 adds the small Azure OpenAI models a fallback deployment may run (`gpt-4o-mini`, `gpt-4.1-mini`, `gpt-4.1-nano`, `gpt-5-mini`, `gpt-5-nano`, `gpt-6.1-sol`). |
 | `usage.py` | `UsageRecorder(inner)` wraps any `LLMClient` and records each request (even if the call then fails) and each response (tokens, model). |
 | `trace_event.py` | The trace schema. `TraceEvent` (fields in section 1), `TokenUsage` (`input`, `output`, `total`, where total must equal the sum; build it with `TokenUsage.of(in, out)`), and `TraceStatus`: `ok`, `retry` (failed, another attempt follows), `failed` (failed, no attempt follows) and `escalated` (the orchestrator's hand-off to a human). |
 | `tracer.py` | `Tracer(sink, clock, trace_id, case_id)`. `span(step=, agent=, llm=, run=, input_summary=, summarise=, attempt=1, retry_follows=False)` runs one agent attempt and emits one event (see section 1); a `TransientError` with `retry_follows` is marked `retry`. `record_escalation(step, attempts, error)` emits the orchestrator's `escalated` event (zero tokens and cost). `events` holds every event so far, for rendering. |
@@ -268,8 +299,9 @@ There is one file per agent: `intake.py`, `enrichment.py`, `risk_scoring.py`, `r
 
 | Function | Purpose |
 |---|---|
-| `main(argv, llm_factory, out, clock, new_trace_id, sleeper, default_model)` | Parses `uw run [--step {intake,enrichment,all}] [--show-trace] [--trace-dir DIR] [--inject-fault STEP=N] [--routing {all-opus,all-haiku,mixed}] [--model STEP=MODEL] [--request-timeout SECONDS] [--fallback-model MODEL] <file>`, `uw report [DIR]` and `uw compare DIR DIR [DIR ...]`. Since M9, `llm_factory(model)` builds a client for one model ID, and `main` wraps one per distinct model in the router; `default_model()` gives the model for steps the routing does not set. The default step is `all`. Wires the real adapters (Anthropic, mock sources, JSONL sink, system clock). Returns exit code 0 (OK, including an escalated case), 2 (permanent failure) or 3 (transient failure). |
-| `build_pipeline_llm(plan, client_for_model, fallback_model, faults)` | Wires routing, the optional fallback (M13) and optional fault injection into one `LLMClient`. Without a fallback, faults wrap the routed client (M7 behaviour); with one, they wrap only the planned model, so the fallback can step in on intake or enrichment. |
+| `main(argv, llm_factory, out, clock, new_trace_id, sleeper, default_model, azure_settings, azure_llm_factory)` | Parses `uw run [--step {intake,enrichment,all}] [--show-trace] [--trace-dir DIR] [--inject-fault STEP=N] [--routing {all-opus,all-haiku,mixed}] [--model STEP=MODEL] [--request-timeout SECONDS] [--fallback-model MODEL] [--fallback-provider azure-openai] <file>`, `uw report [DIR]` and `uw compare DIR DIR [DIR ...]`. Since M9, `llm_factory(model)` builds a client for one model ID, and `main` wraps one per distinct model in the router; `default_model()` gives the model for steps the routing does not set. The default step is `all`. Wires the real adapters (Anthropic, mock sources, JSONL sink, system clock). Returns exit code 0 (OK, including an escalated case), 2 (permanent failure) or 3 (transient failure). |
+| `build_pipeline_llm(plan, client_for_model, fallback_model, faults, provider_fallback=None)` | Wires routing, the optional model fallback (M13), the optional provider fallback (M14) and optional fault injection into one `LLMClient`. Without a fallback, faults wrap the routed client (M7 behaviour); with either, they wrap only the planned model, so the fallback can step in on intake or enrichment. |
+| `load_azure_settings()`, `build_azure_openai_llm(settings, timeout)` | M14 real wiring: read the `AZURE_OPENAI_*` variables from `.env`, and build the `AzureOpenAI` client (`max_retries=0`, the same request timeout as Claude) wrapped in `AzureOpenAILLM`. `main` reads the settings only when `--fallback-provider` is given, so runs without it need no Azure configuration. |
 | `load_application(path)` | Reads an application JSON file into a `RawApplication`. |
 | `run_intake(application, llm, out)` | Runs intake, then prints the profile (ID masked), tokens and cost. |
 | `run_report(traces_dir, out)` | `uw report [DIR]`: prints the cost and latency report for every trace in the folder (default `traces/`). |
@@ -284,12 +316,12 @@ There is one file per agent: `intake.py`, `enrichment.py`, `risk_scoring.py`, `r
 
 | Path | Contents |
 |---|---|
-| `fakes.py` | `FlakyCreditBureau` times out a set number of times, then answers. `BrokenLLM` raises an unclassified exception. `UnexpectedCallError` is what exploding fakes raise. `ScriptedLLM` returns scripted replies or raises scripted errors, and records every request (its reported `model` is configurable since M9). `ReplyByStepLLM` answers each request with the reply for its step, so one fake serves any routing plan. `ExplodingLLM` fails a test if a request reaches it. `ExplodingPropertyData` fails a test if it is called. `FakeClock` makes every span last exactly `tick_ms` (250 ms by default). `InMemoryTraceSink` collects events in a list. `RecordingSleeper` records waits instead of sleeping. `ForbiddenStepLLM` fails a test if a given step calls the model. |
+| `fakes.py` | `FlakyCreditBureau` times out a set number of times, then answers. `BrokenLLM` raises an unclassified exception. `UnexpectedCallError` is what exploding fakes raise. `ScriptedLLM` returns scripted replies or raises scripted errors, and records every request (its reported `model` is configurable since M9). `ReplyByStepLLM` answers each request with the reply for its step, so one fake serves any routing plan. `ExplodingLLM` fails a test if a request reaches it. `ExplodingPropertyData` fails a test if it is called. `FakeClock` makes every span last exactly `tick_ms` (250 ms by default). `InMemoryTraceSink` collects events in a list. `RecordingSleeper` records waits instead of sleeping. `ForbiddenStepLLM` fails a test if a given step calls the model. `UnavailableLLM` (M14) rejects every call with `ProviderUnavailableError`, like a provider with a bad key. |
 | `samples.py` | Known messages for APP-001 (raw application, profile, records, enriched case, assessment) and scripted model replies, shared by the tests. |
 | `test_style_guard.py` | Enforces one assertion per test, no branching in tests, `ids=` on every parametrize, and the core import rule. |
 | `unit/` | Fast tests, no network, run in CI. Arrange, Act, Assert with one assertion each. |
-| `integration/` | Agents wired through the real orchestrator and tracer, with only the model scripted. `test_intake_to_enrichment.py` (M3) and `test_full_pipeline.py` (M4): order of the four spans, each handoff, the schema test over every emitted event, and the context-bleed tests. `test_retry_and_escalation.py` (M7): recovery after two faults, escalation after three (recommendation never called, no risk score), and a permanent error escalating after one attempt. `test_model_routing.py` (M9): mixed routing traces Haiku, Haiku, Opus, Opus, prices each span on its own model, and still recovers from an injected fault. |
-| `eval/` | Slow, paid twins that run the real model. They are deselected by default and skipped without an API key. Run them with `pytest -m slow -rs tests/eval`. |
+| `integration/` | Agents wired through the real orchestrator and tracer, with only the model scripted. `test_intake_to_enrichment.py` (M3) and `test_full_pipeline.py` (M4): order of the four spans, each handoff, the schema test over every emitted event, and the context-bleed tests. `test_retry_and_escalation.py` (M7): recovery after two faults, escalation after three (recommendation never called, no risk score), and a permanent error escalating after one attempt. `test_model_routing.py` (M9): mixed routing traces Haiku, Haiku, Opus, Opus, prices each span on its own model, and still recovers from an injected fault. `test_model_fallback.py` (M13, M14): the model fallback, and a full Anthropic outage where Azure answers intake and enrichment and risk scoring is referred to a human after one attempt. |
+| `eval/` | Slow, paid twins that run the real model. They are deselected by default and skipped without an API key. Run them with `pytest -m slow -rs tests/eval`. `test_real_azure_fallback.py` (M14) runs the real Azure deployment on intake and enrichment with the same prompts and schemas; it is skipped without `AZURE_OPENAI_API_KEY`. |
 
 ---
 
@@ -326,11 +358,27 @@ uw compare traces/routing/all-opus traces/routing/mixed traces/routing/all-haiku
 
 # M13: model fallback (Opus times out once on enrichment, Haiku answers in the same attempt)
 uw run --show-trace --trace-dir /tmp/uw --fallback-model claude-haiku-5-5 --inject-fault enrichment=1 data/applications/app_001_low_risk.json
+
+# M14: provider fallback (Anthropic rejects the key; Azure OpenAI answers intake and enrichment)
+ANTHROPIC_API_KEY=invalid uw run --show-trace --trace-dir /tmp/uw --fallback-model claude-haiku-5-5 --fallback-provider azure-openai data/applications/app_001_low_risk.json
+pytest -m slow -rs tests/eval/test_real_azure_fallback.py   # real Azure deployment (needs AZURE_OPENAI_* in .env)
 ```
 
 ---
 
 ## 7. Changelog
+
+### M14: provider fallback (Azure OpenAI)
+
+- **Why:** the M13 model fallback goes through the same Anthropic account, so an outage, a rejected key or a spent budget defeats both Claude models.
+- **New `adapters/azure_openai_llm.py`.** `AzureOpenAILLM` calls an Azure OpenAI deployment (Microsoft Foundry) through the same `LLMClient` port, with the same prompts and strict JSON schemas. `classify_openai_error` maps every OpenAI SDK error class, with a table test so an SDK upgrade cannot add an unclassified error. `openai==3.63.0` is pinned, like `anthropic`.
+- **New error `ProviderUnavailableError`** (a `PermanentError`). The Claude adapter now raises it for errors that rule out the whole account (credentials, 401, 402, 403, billing on hold, spend limits). The retry policy treats it as permanent, as before; only the provider fallback absorbs it.
+- **`FallbackLLM` gains `absorbs`.** The model fallback keeps absorbing transient errors only; the provider fallback absorbs `PROVIDER_FAILURES`. `fallback_clients_by_step` layers the provider fallback around the model fallback, for intake and enrichment only.
+- **CLI:** `uw run --fallback-provider azure-openai`, off by default. Settings come from `AZURE_OPENAI_ENDPOINT`, `AZURE_OPENAI_API_KEY`, `AZURE_OPENAI_DEPLOYMENT`, `AZURE_OPENAI_API_VERSION` and optionally `AZURE_OPENAI_MODEL`; a missing variable or an unpriced model is a usage error. The run prints a `provider fallback` line.
+- **Pricing:** small Azure OpenAI models added to `PRICES`.
+- **Judgement steps still never fall back.** During a full Anthropic outage the case is referred to a human, with intake and enrichment already done by Azure and recorded in the trace.
+- New paid eval `tests/eval/test_real_azure_fallback.py` (skipped without an Azure key).
+- 916 tests (112 more), still 100% coverage.
 
 ### M13: model fallback
 
