@@ -32,6 +32,23 @@ def test_call_cost_usd_unpriced_model_raises() -> None:
         call_cost_usd("unknown-model", 1, 1)
 
 
+@pytest.mark.parametrize(
+    ("model", "expected"),
+    [
+        # 1M input + 1M output tokens: the input and output prices added
+        ("gpt-4o-mini", 0.75),
+        ("gpt-4.1-mini", 2.00),
+        ("gpt-4.1-nano", 0.50),
+        ("gpt-5-mini", 2.25),
+        ("gpt-5-nano", 0.45),
+        ("gpt-6.1-sol", 12.00),
+    ],
+    ids=str,
+)
+def test_call_cost_usd_azure_openai_fallback_models_are_priced(model: str, expected: float) -> None:
+    assert call_cost_usd(model, 1_000_000, 1_000_000) == pytest.approx(expected)
+
+
 # ---------- is_priced ----------
 def test_is_priced_known_model_is_true() -> None:
     assert is_priced("claude-haiku-5-5") is True

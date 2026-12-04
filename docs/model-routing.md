@@ -78,7 +78,7 @@ Every span succeeded on its first attempt. No configuration needed a retry or es
 
 Mixed routing is a **candidate, pending a labelled evaluation**. It is not ready to adopt. It halved the cost and kept every decision here, and Haiku found the same undeclared claims for APP-002 that Opus did. But three hand-written cases show consistency with the baseline, not accuracy, and this run cannot show how often Haiku's enrichment would miss a conflict that changes a decision. If the evaluation confirms it, mixed routing through the Message Batches API would come to about $0.008 per case, or about $79 a month at 10,000 cases.
 
-All-Haiku is not a candidate on this evidence: the borderline case scored 0.45 against Opus's 0.50, closer to the approve threshold. That drift is a warning, not a measurement. Opus's own run-to-run variation on the same case was not measured (the final run scored APP-001 at 0.12 where an earlier run scored 0.1), so some or all of the 0.05 could be noise. Repeating each case several times per model would separate the two. The evaluation needed for either is a labelled set of applications that includes cases near the 0.4 and 0.7 thresholds and cases with subtle conflicts between the declared and recorded history.
+All-Haiku is not a candidate on this evidence: the borderline case scored 0.45 against Opus's 0.50, closer to the approve threshold. That drift is a warning, not a measurement. Opus's own run-to-run variation on the same case was not measured (two Opus runs of APP-001 on the same code scored it 0.12 and 0.1), so some or all of the 0.05 could be noise. Repeating each case several times per model would separate the two. The evaluation needed for either is a labelled set of applications that includes cases near the 0.4 and 0.7 thresholds and cases with subtle conflicts between the declared and recorded history.
 
 ## Model fallback (M13)
 
@@ -91,6 +91,16 @@ uw run --show-trace --trace-dir /tmp/uw --fallback-model claude-haiku-5-5 --inje
 Opus times out once on enrichment (an injected fault), Haiku answers, and the case continues with no retry and no backoff. The trace shows `model` as Haiku for that span and a `fallback:` line with the Opus error. Without `--fallback-model` the same run retries, waits 0.5 s and succeeds on attempt 2.
 
 Fallback is off by default, and risk scoring and recommendation never fall back. The comparison above found Haiku not trusted for the judgement steps (0.45 against 0.50 on the borderline case, next to the 0.4 edge), so letting it score or decide whenever Opus has a transient failure would contradict that finding. A transient failure there is retried on Opus and then referred to a human. Intake and enrichment are the steps the mixed preset already runs on Haiku, so a fallback there trades nothing the comparison did not already accept. The trace makes every fallback visible to the human reviewer.
+
+### Provider fallback (M14)
+
+Both Claude models go through the same Anthropic account, so an outage, a rejected key or a spent budget defeats the model fallback. `--fallback-provider azure-openai` adds an Azure OpenAI deployment as the last fallback for the same two steps: it answers when both Claude models failed transiently, or at once when Anthropic rejects the account (`ProviderUnavailableError`).
+
+```bash
+ANTHROPIC_API_KEY=invalid uw run --show-trace --trace-dir /tmp/uw --fallback-model claude-haiku-5-5 --fallback-provider azure-openai data/applications/app_001_low_risk.json
+```
+
+With the invalid key, intake and enrichment are answered by Azure (their `fallback:` lines read "Anthropic failed: AuthenticationError ..."), and risk scoring fails once and is referred to a human, as the judgement steps never fall back. The Azure deployment should be a small model, for the same reason Haiku is the model fallback: these steps extract and summarise, they do not judge.
 
 ## Caveats
 

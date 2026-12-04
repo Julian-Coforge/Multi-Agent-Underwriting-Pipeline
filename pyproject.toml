@@ -11,6 +11,8 @@ requires-python = ">=3.12"
 dependencies = [
     # Pinned: the adapter tests list every SDK error class, so an upgrade is a reviewed change.
     "anthropic==2.16.0",
+    # Provider fallback (M14); pinned for the same reason as anthropic.
+    "openai==3.63.0",
     "pydantic>=2.9,<3",
     "python-dotenv>=1.0,<2",
 ]
@@ -65,7 +67,7 @@ pythonpath = ["src", "."]
 addopts = "--strict-markers --import-mode=importlib -m 'not slow'"
 markers = [
     "slow: loads a real model or external resource (deselect with -m 'not slow')",
-    "eval: calls a paid API; skipped when ANTHROPIC_API_KEY is not set",
+    "eval: calls a paid API; skipped when its API key (ANTHROPIC_API_KEY or AZURE_OPENAI_API_KEY) is not set",
 ]
 
 # ---------- coverage ----------

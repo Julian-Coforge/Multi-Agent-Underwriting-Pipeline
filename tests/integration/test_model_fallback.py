@@ -6,7 +6,13 @@ model answered and why. Risk scoring and recommendation never fall back: a trans
 failure there is retried on the planned model and then referred to a human.
 """
 
-from tests.fakes import FakeClock, InMemoryTraceSink, RecordingSleeper, ReplyByStepLLM
+from tests.fakes import (
+    FakeClock,
+    InMemoryTraceSink,
+    RecordingSleeper,
+    ReplyByStepLLM,
+    UnavailableLLM,
+)
 from tests.samples import (
     ENRICHMENT_REPLY,
     INTAKE_REPLY,
@@ -106,3 +112,64 @@ def test_risk_scoring_timeout_costs_a_retry_and_a_backoff() -> None:
 
 def test_risk_scoring_that_keeps_timing_out_is_referred_to_a_human() -> None:
     assert (RISK_KEEPS_TIMING_OUT[-1].output or {}).get("decision") == "refer_to_human"
+
+
+# ---------- provider fallback (M14): Anthropic unavailable, Azure OpenAI answers ----------
+AZURE = "gpt-4.1-mini"
+
+
+def _outage_events(fallback_model: str | None = HAIKU) -> tuple[TraceEvent, ...]:
+    """Every Claude call is rejected (bad key); Azure OpenAI is the provider fallback."""
+    llm = ModelRoutingLLM(
+        fallback_clients_by_step(
+            resolve_routing(OPUS),
+            primary_for_model=lambda _m: UnavailableLLM(),
+            fallback_for_model=lambda _m: UnavailableLLM(),
+            fallback_model=fallback_model,
+            provider_fallback=_model(AZURE),
+        )
+    )
+    tracer = Tracer(InMemoryTraceSink(), FakeClock(), "trace-1", RAW_APPLICATION.application_id)
+    deps = PipelineDeps(
+        llm=llm,
+        credit_bureau=InMemoryCreditBureau(),
+        claims_history=InMemoryClaimsHistory(),
+        property_data=InMemoryPropertyData(),
+        sleeper=RecordingSleeper(),
+    )
+    run_case(RAW_APPLICATION, deps, tracer)
+    return tracer.events
+
+
+ANTHROPIC_DOWN = _outage_events()
+
+
+def test_provider_outage_intake_and_enrichment_are_answered_by_azure() -> None:
+    assert [e.model for e in ANTHROPIC_DOWN[:2]] == [AZURE, AZURE]
+
+
+def test_provider_outage_span_records_that_anthropic_failed() -> None:
+    reason = ANTHROPIC_DOWN[0].fallback_from or ""
+
+    assert reason.startswith("Anthropic failed: AuthenticationError")
+
+
+def test_provider_outage_risk_scoring_is_not_retried() -> None:
+    # intake, enrichment, one failed risk scoring attempt, escalation: no backoff, no retry
+    assert len(ANTHROPIC_DOWN) == 4
+
+
+def test_provider_outage_risk_scoring_is_never_answered_by_azure() -> None:
+    assert AZURE not in [e.model for e in ANTHROPIC_DOWN[2:]]
+
+
+def test_provider_outage_is_referred_to_a_human() -> None:
+    assert (ANTHROPIC_DOWN[-1].output or {}).get("decision") == "refer_to_human"
+
+
+def test_provider_outage_escalation_names_risk_scoring() -> None:
+    assert ANTHROPIC_DOWN[-1].step == "risk_scoring"
+
+
+def test_provider_outage_without_a_model_fallback_still_reaches_azure() -> None:
+    assert [e.model for e in _outage_events(fallback_model=None)[:2]] == [AZURE, AZURE]

@@ -25,3 +25,12 @@ class PolicyViolationError(TransientError):
     separately so an escalation tells the human reviewer it was a policy breach,
     not a timeout.
     """
+
+
+class ProviderUnavailableError(PermanentError):
+    """The model provider rejects every call from this account: bad key, no access, spent budget.
+
+    Permanent for the retry policy (another attempt at the same provider cannot help),
+    but not for the request: a different provider can still answer it, so the provider
+    fallback (M14) absorbs this error where a same-provider model fallback must not.
+    """

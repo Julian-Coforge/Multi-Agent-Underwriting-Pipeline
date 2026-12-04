@@ -10,7 +10,7 @@ from typing import Any, Literal
 
 import anthropic
 
-from underwriting.domain.errors import PermanentError, TransientError
+from underwriting.domain.errors import PermanentError, ProviderUnavailableError, TransientError
 from underwriting.ports import LLMRequest, LLMResponse
 
 Effort = Literal["low", "medium", "high", "xhigh", "max"]
@@ -23,21 +23,35 @@ _TRANSIENT_ERRORS: tuple[type[Exception], ...] = (
     anthropic.RetryableError,
 )
 _TRANSIENT_STATUSES = frozenset({408, 409, 429})  # request timeout, conflict, rate limit
-# A spend limit is reported as a 429 but does not clear within our backoff window,
-# and a 501 means the endpoint does not exist, so retrying cannot help.
-_PERMANENT_DESPITE_STATUS: tuple[type[Exception], ...] = (
+# A 501 means the endpoint does not exist, so retrying cannot help.
+_PERMANENT_DESPITE_STATUS: tuple[type[Exception], ...] = (anthropic.HTTPNotImplementedError,)
+# Our key or account cannot use Anthropic at all (M14): no credentials, a rejected key,
+# no permission, billing on hold or a spend limit (a 429 that does not clear within our
+# backoff window). Retrying cannot help, but another provider can still answer.
+_PROVIDER_UNAVAILABLE_ERRORS: tuple[type[Exception], ...] = (
+    anthropic.CredentialsError,
+    anthropic.AuthenticationError,
+    anthropic.PaymentRequiredError,
+    anthropic.PermissionDeniedError,
+    anthropic.OrganizationOnHoldError,
     anthropic.EnforcedSpendLimitReachedError,
     anthropic.ContractSpendLimitReachedError,
-    anthropic.HTTPNotImplementedError,
 )
+_PROVIDER_UNAVAILABLE_STATUSES = frozenset({401, 402, 403})
 
 
 def classify_sdk_error(error: Exception) -> type[TransientError] | type[PermanentError]:
     """Map any Anthropic SDK exception onto the pipeline's error taxonomy.
 
     Anything not known to be worth retrying is permanent, so no SDK error can
-    escape the retry policy unclassified and make the orchestrator raise.
+    escape the retry policy unclassified and make the orchestrator raise. A
+    permanent error that rules out the whole provider is ``ProviderUnavailableError``.
     """
+    if isinstance(error, _PROVIDER_UNAVAILABLE_ERRORS) or (
+        isinstance(error, anthropic.APIStatusError)
+        and error.status_code in _PROVIDER_UNAVAILABLE_STATUSES
+    ):
+        return ProviderUnavailableError
     if isinstance(error, _PERMANENT_DESPITE_STATUS):
         return PermanentError
     if isinstance(error, _TRANSIENT_ERRORS):
