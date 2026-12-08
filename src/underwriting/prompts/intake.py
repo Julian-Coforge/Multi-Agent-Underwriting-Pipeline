@@ -1,4 +1,4 @@
-"""Intake prompt, version 2.
+"""Intake prompt, version 3 (the form's national ID arrives masked).
 
 Kept as Python constants rather than a file so the agent stays free of I/O.
 """
@@ -7,7 +7,7 @@ from typing import Any
 
 from underwriting.prompts import UNTRUSTED_DATA_RULE
 
-PROMPT_VERSION = "intake_v2"
+PROMPT_VERSION = "intake_v3"
 
 SYSTEM_PROMPT = (
     """\
@@ -22,6 +22,8 @@ Rules:
 - sum_insured_usd is a plain number in US dollars, with no symbols or commas.
 - property_postcode is null when the application gives none.
 - declared_prior_claims lists every past claim the applicant mentions, or is empty.
+- The national ID in the form fields is masked except its last four characters.
+  Copy it exactly as shown; never guess the hidden characters.
 - If a required value (full name, date of birth, national ID, coverage type,
   sum insured) is absent or unreadable, name it in missing_fields and put an
   empty string or 0 in its place. Otherwise missing_fields is empty.

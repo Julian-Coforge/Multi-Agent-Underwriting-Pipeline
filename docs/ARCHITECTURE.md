@@ -251,7 +251,7 @@ PermanentError that is not provider-level (bad request, refusal): raised unchang
 
 | File | Main function | Notes |
 |---|---|---|
-| `intake.py` | `intake_agent(application, llm) -> ApplicantProfile` | `build_intake_request()` formats the text and form fields. If the model reports `missing_fields`, it raises `PermanentError`. |
+| `intake.py` | `intake_agent(application, llm) -> ApplicantProfile` | `build_intake_request()` formats the text and form fields; the form's national ID is masked (`***-**-6789`, `MASKED_FORM_FIELDS`, M14), so no model provider sees the full ID. `reconcile_with_form()` takes the national ID and coverage type from the form and compares the national ID on its last four characters. If the model reports `missing_fields`, it raises `PermanentError`. |
 | `enrichment.py` | `enrichment_agent(profile, llm, credit_bureau, claims_history, property_data) -> EnrichedCase` | Code fetches the records; the model only interprets them. Property data is looked up only when there is a postcode. Home cover with no property record (no postcode, or one the register does not know) raises `PermanentError` before the model is called (M12). The model cannot overwrite the records. |
 | `risk_scoring.py` | `risk_scoring_agent(case, llm) -> RiskAssessment` | A score outside 0 to 1 raises `TransientError`. |
 | `recommendation.py` | `recommendation_agent(assessment, case, llm) -> Recommendation` | After validation, the policy guard rejects a decision not in `allowed_decisions(score)`. |
@@ -377,8 +377,11 @@ pytest -m slow -rs tests/eval/test_real_azure_fallback.py   # real Azure deploym
 - **CLI:** `uw run --fallback-provider azure-openai`, off by default. Settings come from `AZURE_OPENAI_ENDPOINT`, `AZURE_OPENAI_API_KEY`, `AZURE_OPENAI_DEPLOYMENT`, `AZURE_OPENAI_API_VERSION` and optionally `AZURE_OPENAI_MODEL`; a missing variable or an unpriced model is a usage error. The run prints a `provider fallback` line.
 - **Pricing:** small Azure OpenAI models added to `PRICES`.
 - **Judgement steps still never fall back.** During a full Anthropic outage the case is referred to a human, with intake and enrichment already done by Azure and recorded in the trace.
-- New paid eval `tests/eval/test_real_azure_fallback.py` (skipped without an Azure key).
-- 916 tests (112 more), still 100% coverage.
+- **National ID masked in the intake prompt** (after review): with a second vendor, the full SSN would have gone to Azure too. The model never needed it (the profile takes it from the form), so the prompt now shows `***-**-6789` for every provider and the form check compares the last four characters. Prompt `intake_v3` tells the model to copy the masked value. Still sent: name, date of birth and address (needed for extraction); an ID typed into the free text is not masked.
+- **Azure evaluated** (after review): `tests/eval/test_real_azure_fallback.py` holds the deployment to the same checks as Claude (shared cases in `tests/eval/cases.py`): intake facts, the declared claim, flood-zone notes, each undeclared claim, no false conflicts, and an end-to-end check that Azure intake and enrichment plus Claude judgement still give approve, deny and refer. 17 paid evals; 50 in total.
+- **Model and price named:** the deployment runs `gpt-6.1-sol`, priced at OpenAI's list rates ($2.00 / $10.00 per million input / output tokens), assumed equal to Azure Global Standard.
+- **Final traces re-recorded on intake_v3** (after review): mean $0.0316 and 10.3 s per case, p95 11.3 s, $316 a month at 10,000 cases; same verdict (batch, not real-time). `docs/cost-latency.md` and report section 6 updated.
+- 920 tests (116 more), still 100% coverage.
 
 ### M13: model fallback
 

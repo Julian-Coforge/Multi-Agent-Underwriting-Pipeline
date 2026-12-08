@@ -3,6 +3,7 @@
 from underwriting.agents._output import parse_json_object, validate_output
 from underwriting.domain.errors import PermanentError, TransientError
 from underwriting.domain.models import ApplicantProfile, RawApplication
+from underwriting.observability.masking import VISIBLE_CHARACTERS, mask_identifier
 from underwriting.ports import LLMClient, LLMRequest
 from underwriting.prompts import escape_tags
 from underwriting.prompts import intake as prompt
@@ -14,11 +15,19 @@ AGENT = "intake"
 # score the wrong person; the form value is used, and a disagreement is an error.
 FORM_FIELD_FOR = {"national_id": "national_id", "coverage_type": "coverage_requested"}
 
+# Form fields the model only ever sees masked (M14). The national ID is a full SSN and
+# the model never needs it: the profile takes it from the form. Masking keeps it out of
+# every model provider's hands, including the Azure OpenAI fallback.
+MASKED_FORM_FIELDS = frozenset({"national_id"})
+
 
 def _normalise(field: str, value: object) -> str:
+    """Comparable form of a value. A national ID compares on its last four characters,
+    the only ones the model sees."""
     text = str(value).strip()
     if field == "national_id":
-        return "".join(character for character in text if character.isalnum())
+        alphanumeric = "".join(character for character in text if character.isalnum())
+        return alphanumeric[-VISIBLE_CHARACTERS:]
     return text.lower()
 
 
@@ -28,6 +37,8 @@ def reconcile_with_form(data: dict[str, object], application: RawApplication) ->
     A field the form does not carry keeps the model's value. A field the model read
     differently from the form raises ``TransientError``: the model misread the
     application, so a retry may succeed, and the case is never scored on a guess.
+    The national ID is compared on its last four characters, the only ones the model
+    is shown (``MASKED_FORM_FIELDS``).
     """
     reconciled = dict(data)
     for field, form_key in FORM_FIELD_FOR.items():
@@ -41,8 +52,16 @@ def reconcile_with_form(data: dict[str, object], application: RawApplication) ->
     return reconciled
 
 
+def _form_value_for_prompt(key: str, value: str) -> str:
+    return mask_identifier(value) if key in MASKED_FORM_FIELDS else value
+
+
 def build_intake_request(application: RawApplication) -> LLMRequest:
-    form_fields = "\n".join(f"{key}: {value}" for key, value in application.form_fields.items())
+    """Build the model call. The form's national ID is masked: the model never needs it."""
+    form_fields = "\n".join(
+        f"{key}: {_form_value_for_prompt(key, value)}"
+        for key, value in application.form_fields.items()
+    )
     return LLMRequest(
         system=prompt.SYSTEM_PROMPT,
         user=prompt.USER_TEMPLATE.format(

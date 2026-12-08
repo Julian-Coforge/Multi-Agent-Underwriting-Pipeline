@@ -51,8 +51,9 @@ def resource_url(endpoint: str) -> str:
 class AzureOpenAISettings:
     """Where the fallback deployment is and how to price it. The key is never printed.
 
-    ``model`` is the model the deployment runs (``gpt-4.1-mini``), used to price each
-    call; it defaults to the deployment name, which in Foundry is often the same.
+    ``model`` is the model the deployment runs (``gpt-6.1-sol`` in this project), used
+    to price each call; it defaults to the deployment name, which in Foundry is often
+    the same.
     """
 
     endpoint: str

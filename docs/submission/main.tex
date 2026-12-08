@@ -93,7 +93,7 @@
 Four agents (intake, enrichment, risk scoring, recommendation), each making one Claude call
 (Claude Opus 5.5, effort low), wired by explicit message passing in Python. Every agent attempt is
 traced to JSONL, transient failures are retried with backoff and then escalated to a human, and
-GitHub Actions runs format, lint, strict type checking, 916 tests at 100\% coverage and a dependency
+GitHub Actions runs format, lint, strict type checking, 920 tests at 100\% coverage and a dependency
 audit on every push. If the planned model fails transiently, an optional fallback model can answer in
 the same attempt, and if Anthropic as a whole cannot answer, an optional second provider (Azure
 OpenAI) can, for intake and enrichment only.
@@ -208,7 +208,7 @@ The extra plumbing is four function calls in one orchestrator. In return, the fo
 \section{Agents and unit tests}
 Each agent is a typed function: one message in, one message out, with the model client injected. Unit tests use a hardcoded input and a scripted model (no network), follow Arrange-Act-Assert with one assertion per test, and cover success, malformed output and failure. Each agent's test file is followed by its passing run.
 
-\evidence{2a}{Intake agent: unit test code (\texttt{tests/unit/agents/test\_intake.py}). Excerpt: line numbers match the file, and the full file is in the repository.}
+\evidence{2a}{Intake agent: unit test code (\texttt{tests/unit/agents/test\_intake.py}), including the tests that the model only ever sees the national ID masked. Excerpt: line numbers match the file, and the full file is in the repository.}
 \begin{lstlisting}[style=py, firstnumber=13]
 APPLICATION = RawApplication(
     application_id="APP-001",
@@ -252,6 +252,19 @@ def test_intake_agent_national_id_differing_from_form_raises_transient_error() -
         intake_agent(FORM_APPLICATION, llm)
 
 
+def test_intake_agent_model_echoing_the_masked_national_id_uses_form_value() -> None:
+    llm = _llm_returning({**EXTRACTION, "national_id": "***-**-6789"})
+
+    assert intake_agent(FORM_APPLICATION, llm).national_id == "123-45-6789"
+
+
+def test_intake_agent_national_id_with_other_last_four_raises_transient_error() -> None:
+    llm = _llm_returning({**EXTRACTION, "national_id": "***-**-6780"})
+
+    with pytest.raises(TransientError, match="national_id does not match"):
+        intake_agent(FORM_APPLICATION, llm)
+
+
 def test_intake_agent_coverage_type_comes_from_form() -> None:
     assert (
         intake_agent(FORM_APPLICATION, _llm_returning(EXTRACTION)).coverage_type
@@ -278,7 +291,24 @@ def test_intake_agent_model_omitting_national_id_uses_form_value() -> None:
     assert intake_agent(FORM_APPLICATION, _llm_returning(extraction)).national_id == "123-45-6789"
 \end{lstlisting}
 \excerptgap
-\begin{lstlisting}[style=py, firstnumber=141]
+\begin{lstlisting}[style=py, firstnumber=137]
+def test_intake_agent_sends_only_the_masked_national_id_to_llm() -> None:
+    llm = _llm_returning(EXTRACTION)
+
+    intake_agent(APPLICATION, llm)
+
+    assert "national_id: ***-**-6789" in llm.requests[0].user
+
+
+def test_intake_agent_never_sends_the_full_national_id_from_the_form() -> None:
+    llm = _llm_returning(EXTRACTION)
+
+    intake_agent(APPLICATION, llm)
+
+    assert "123-45-6789" not in llm.requests[0].user
+\end{lstlisting}
+\excerptgap
+\begin{lstlisting}[style=py, firstnumber=170]
 def test_intake_agent_model_reports_missing_field_raises_permanent_error() -> None:
     llm = _llm_returning({**EXTRACTION, "missing_fields": ["date_of_birth"]})
 
@@ -293,7 +323,7 @@ def test_intake_agent_malformed_json_raises_transient_error() -> None:
 
 \begin{landscape}
 
-\evidence{2b}{Intake agent: unit tests passing (\texttt{pytest -v tests/unit/agents/test\_intake.py}, 20 passed), including the form-versus-model identity tests.}
+\evidence{2b}{Intake agent: unit tests passing (\texttt{pytest -v tests/unit/agents/test\_intake.py}, 24 passed), including the form-versus-model identity tests and the masked national ID.}
 \begin{center}
 \shot{02b_final.png}{0.78}
 \end{center}
@@ -498,19 +528,20 @@ def test_policy_violation_is_retried_as_transient_error() -> None:
 
 \begin{landscape}
 
-\evidence{2k}{All four agents evaluated against the real model: \texttt{pytest -m slow -v tests/eval} (33 passed). Each eval checks a correct outcome, and free text, the risk factors included, is judged for its meaning by the grader model in figure 2m, never by looking for a word. Four negative controls (right words, wrong meaning) must be rejected and four positive controls (right meaning, other words) must be accepted. These paid tests are deselected in CI.}
+\evidence{2k}{All four agents evaluated against the real model: \texttt{pytest -m slow -v tests/eval} (50 passed: the 33 Claude evals and the 17 Azure OpenAI fallback evals of figure 7p). Each eval checks a correct outcome, and free text, the risk factors included, is judged for its meaning by the grader model in figure 2m, never by looking for a word. Four negative controls (right words, wrong meaning) must be rejected and four positive controls (right meaning, other words) must be accepted. These paid tests are deselected in CI.}
 \begin{center}
 \shot{02k_v2.png}{0.78}
 \end{center}
 \end{landscape}
 
-\evidence{2l}{Intake agent (\texttt{src/underwriting/agents/intake.py}). The national ID and coverage type come from the submitted form, not the model: the national ID keys the credit and claims lookups, so a misread digit would score the wrong person. If the model reads either differently from the form, the attempt fails and is retried.}
+\evidence{2l}{Intake agent (\texttt{src/underwriting/agents/intake.py}). The national ID and coverage type come from the submitted form, not the model: the national ID keys the credit and claims lookups, so a misread digit would score the wrong person. If the model reads either differently from the form, the attempt fails and is retried. The model never needs the full national ID, so the prompt carries it masked (\texttt{***-**-6789}) and the check compares the last four characters; the full ID never reaches any model provider, the Azure OpenAI fallback included.}
 \begin{lstlisting}[style=py]
 """Intake agent: RawApplication in, ApplicantProfile out (ADR-0001)."""
 
 from underwriting.agents._output import parse_json_object, validate_output
 from underwriting.domain.errors import PermanentError, TransientError
 from underwriting.domain.models import ApplicantProfile, RawApplication
+from underwriting.observability.masking import VISIBLE_CHARACTERS, mask_identifier
 from underwriting.ports import LLMClient, LLMRequest
 from underwriting.prompts import escape_tags
 from underwriting.prompts import intake as prompt
@@ -522,11 +553,19 @@ AGENT = "intake"
 # score the wrong person; the form value is used, and a disagreement is an error.
 FORM_FIELD_FOR = {"national_id": "national_id", "coverage_type": "coverage_requested"}
 
+# Form fields the model only ever sees masked (M14). The national ID is a full SSN and
+# the model never needs it: the profile takes it from the form. Masking keeps it out of
+# every model provider's hands, including the Azure OpenAI fallback.
+MASKED_FORM_FIELDS = frozenset({"national_id"})
+
 
 def _normalise(field: str, value: object) -> str:
+    """Comparable form of a value. A national ID compares on its last four characters,
+    the only ones the model sees."""
     text = str(value).strip()
     if field == "national_id":
-        return "".join(character for character in text if character.isalnum())
+        alphanumeric = "".join(character for character in text if character.isalnum())
+        return alphanumeric[-VISIBLE_CHARACTERS:]
     return text.lower()
 
 
@@ -536,6 +575,8 @@ def reconcile_with_form(data: dict[str, object], application: RawApplication) ->
     A field the form does not carry keeps the model's value. A field the model read
     differently from the form raises ``TransientError``: the model misread the
     application, so a retry may succeed, and the case is never scored on a guess.
+    The national ID is compared on its last four characters, the only ones the model
+    is shown (``MASKED_FORM_FIELDS``).
     """
     reconciled = dict(data)
     for field, form_key in FORM_FIELD_FOR.items():
@@ -549,8 +590,16 @@ def reconcile_with_form(data: dict[str, object], application: RawApplication) ->
     return reconciled
 
 
+def _form_value_for_prompt(key: str, value: str) -> str:
+    return mask_identifier(value) if key in MASKED_FORM_FIELDS else value
+
+
 def build_intake_request(application: RawApplication) -> LLMRequest:
-    form_fields = "\n".join(f"{key}: {value}" for key, value in application.form_fields.items())
+    """Build the model call. The form's national ID is masked: the model never needs it."""
+    form_fields = "\n".join(
+        f"{key}: {_form_value_for_prompt(key, value)}"
+        for key, value in application.form_fields.items()
+    )
     return LLMRequest(
         system=prompt.SYSTEM_PROMPT,
         user=prompt.USER_TEMPLATE.format(
@@ -1298,7 +1347,7 @@ class TraceEvent(BaseModel):
 \begin{landscape}
 \clearpage
 \section{Traces for three applications}
-Three mock applications, one per outcome, run end to end on the real model. They were run on the final code, after the hardening in section 10 (prompt versions \texttt{\_v2}), using \texttt{uw run --show-trace --trace-dir traces/final data/applications/<file>.json}, and each run's events are committed in \texttt{traces/final/APP-001.jsonl}, \texttt{APP-002.jsonl} and \texttt{APP-003.jsonl}. Each screenshot shows the case result followed by the rendered trace.
+Three mock applications, one per outcome, run end to end on the real model. They were run on the final code, after the hardening in section 10 and the national ID masking in section 7 (prompt versions \texttt{intake\_v3}, the others \texttt{\_v2}), using \texttt{uw run --show-trace --trace-dir traces/final data/applications/<file>.json}, and each run's events are committed in \texttt{traces/final/APP-001.jsonl}, \texttt{APP-002.jsonl} and \texttt{APP-003.jsonl}. Each screenshot shows the case result followed by the rendered trace.
 
 \evidence{5a}{APP-001, low risk: approve (risk score 0.1).}
 \begin{center}
@@ -1308,7 +1357,7 @@ Three mock applications, one per outcome, run end to end on the real model. They
 
 \begin{landscape}
 
-\evidence{5b}{APP-002, high risk (flood zone, undeclared claims, poor credit): deny (risk score 0.95).}
+\evidence{5b}{APP-002, high risk (flood zone, undeclared claims, poor credit): deny (risk score 0.93).}
 \begin{center}
 \shot{5b_final.png}{0.78}
 \end{center}
@@ -1329,7 +1378,7 @@ Three mock applications, one per outcome, run end to end on the real model. They
 \evidence{6a}{Output of \texttt{uw report traces/final}.}
 \begin{center}\shot{06a_final.png}{0.4}\end{center}
 \subsection*{Cost and latency analysis}
-Every figure comes from the three committed traces in \texttt{traces/final/}: real runs on Claude Opus 5.5, effort \texttt{low}, the same runs shown in figures 5a to 5c, on the final code (prompt versions \texttt{\_v2}). They are produced by:
+Every figure comes from the three committed traces in \texttt{traces/final/}: real runs on Claude Opus 5.5, effort \texttt{low}, the same runs shown in figures 5a to 5c, on the final code (prompt versions \texttt{intake\_v3}, the others \texttt{\_v2}). They are produced by:
 
 \begin{lstlisting}[style=plain]
 uw report traces/final
@@ -1344,10 +1393,10 @@ Prices are Anthropic's published rates: Claude Opus 5.5 costs \$4 per million in
 \toprule
 \textbf{Agent} & \textbf{Input tokens} & \textbf{Output tokens} & \textbf{Cost} & \textbf{Latency} & \textbf{Share of time} \\
 \midrule
-intake & 1,170 & 112 & \$0.0069 & 2.2 s & 21\% \\
-enrichment & 854 & 209 & \$0.0076 & 2.7 s & 26\% \\
-risk scoring & 1,162 & 166 & \$0.0080 & 2.9 s & 27\% \\
-recommendation & 1,220 & 182 & \$0.0085 & 2.7 s & 26\% \\
+intake & 1,214 & 112 & \$0.0071 & 2.2 s & 21\% \\
+enrichment & 854 & 229 & \$0.0080 & 2.9 s & 28\% \\
+risk scoring & 1,183 & 171 & \$0.0082 & 2.6 s & 26\% \\
+recommendation & 1,245 & 166 & \$0.0083 & 2.6 s & 26\% \\
 \bottomrule
 \end{tabularx}
 
@@ -1358,19 +1407,19 @@ recommendation & 1,220 & 182 & \$0.0085 & 2.7 s & 26\% \\
 \toprule
 \textbf{Case} & \textbf{Decision} & \textbf{Latency} & \textbf{Input tokens} & \textbf{Output tokens} & \textbf{Cost (Opus 5.5)} & \textbf{Same tokens on Haiku 5.5} \\
 \midrule
-APP-001 & approve & 9.5 s & 4,045 & 506 & \$0.0263 & \$0.0007 \\
-APP-002 & deny & 10.6 s & 4,781 & 804 & \$0.0352 & \$0.0009 \\
-APP-003 & refer\_to\_human & 11.4 s & 4,393 & 698 & \$0.0315 & \$0.0008 \\
-\textbf{Mean} &  & \textbf{10.5 s} &  &  & \textbf{\$0.0310} & \textbf{\$0.0008} \\
+APP-001 & approve & 8.8 s & 4,091 & 489 & \$0.0261 & \$0.0007 \\
+APP-002 & deny & 11.3 s & 4,851 & 821 & \$0.0358 & \$0.0009 \\
+APP-003 & refer\_to\_human & 10.9 s & 4,547 & 725 & \$0.0327 & \$0.0008 \\
+\textbf{Mean} &  & \textbf{10.3 s} &  &  & \textbf{\$0.0316} & \textbf{\$0.0008} \\
 \bottomrule
 \end{tabularx}
 
 \end{center}
 \begin{itemize}
-\item \textbf{p95 latency} is 11.4 s. With three cases, nearest-rank p95 is the slowest case.
+\item \textbf{p95 latency} is 11.3 s. With three cases, nearest-rank p95 is the slowest case.
 \item The high-risk case costs the most because there is more to say: three claims and three conflicts make longer notes and rationales.
 \item \textbf{Where the money goes:} output tokens are about 13\% of tokens but about 43\% of cost, because output is priced 5 times higher than input.
-\item \textbf{Where the time goes:} latency is spread evenly. Each call takes 2 to 3 s, and no single agent is a bottleneck. Risk scoring is the slowest, at 2,855 ms against 2,711 ms for recommendation and 2,710 ms for enrichment.
+\item \textbf{Where the time goes:} latency is spread evenly. Each call takes 2 to 3 s, and no single agent is a bottleneck. Enrichment is the slowest, at 2,870 ms against 2,649 ms for risk scoring and 2,634 ms for recommendation.
 \end{itemize}
 \subsection*{Against the budgets set in the plan}
 \begin{center}\small
@@ -1378,9 +1427,9 @@ APP-003 & refer\_to\_human & 11.4 s & 4,393 & 698 & \$0.0315 & \$0.0008 \\
 \toprule
 \textbf{Budget (set before building)} & \textbf{Measured} & \textbf{Result} \\
 \midrule
-At most \$0.05 per case on Opus 5.5 & \$0.031 mean, \$0.035 worst & Within budget \\
-At most 20 s per case & 10.5 s mean, 11.4 s worst & Within budget \\
-Plan estimate: \$0.037 per case & \$0.031 & 16\% under estimate (fewer output tokens than assumed) \\
+At most \$0.05 per case on Opus 5.5 & \$0.032 mean, \$0.036 worst & Within budget \\
+At most 20 s per case & 10.3 s mean, 11.3 s worst & Within budget \\
+Plan estimate: \$0.037 per case & \$0.032 & 15\% under estimate (fewer output tokens than assumed) \\
 \bottomrule
 \end{tabularx}
 
@@ -1392,9 +1441,9 @@ At 10,000 cases per month:
 \toprule
 \textbf{Option} & \textbf{Monthly cost} \\
 \midrule
-Opus 5.5, standard API & \$310.12 \\
-Opus 5.5, Message Batches API (50\% off) & \$155.06 \\
-Haiku 5.5, if it used the same tokens & \$7.75 \\
+Opus 5.5, standard API & \$315.52 \\
+Opus 5.5, Message Batches API (50\% off) & \$157.76 \\
+Haiku 5.5, if it used the same tokens & \$7.89 \\
 \bottomrule
 \end{tabularx}
 
@@ -1408,16 +1457,16 @@ The plan wrote the decision rule before any run:
 \end{itemize}
 The brief provides no thresholds, so these are our own assumptions, set in the plan before building. 5 s is a common limit for how long a person will wait after pressing submit. The \$500 monthly budget is \$0.05 per case at 10,000 cases, an assumed volume; it keeps model cost a small fraction of what manual handling of a case costs.
 
-Measured, \textbf{p95 is 11.4 s, more than twice the real-time limit, so the pipeline is not suitable for real time.} The monthly cost of \$310 is within the \$500 budget (and \$155 through the Batches API), \textbf{so it is suitable for batch.}
+Measured, \textbf{p95 is 11.3 s, more than twice the real-time limit, so the pipeline is not suitable for real time.} The monthly cost of \$316 is within the \$500 budget (and \$158 through the Batches API), \textbf{so it is suitable for batch.}
 
-The reason is structural. The four calls must run in sequence, because each agent needs the previous agent's output. The 10.5 s is four round trips of about 2.6 s each, and none of them can overlap. (The plan suggested running enrichment and risk scoring in parallel. That is not possible, because risk scoring reads enrichment's output.)
+The reason is structural. The four calls must run in sequence, because each agent needs the previous agent's output. The 10.3 s is four round trips of about 2.6 s each, and none of them can overlap. (The plan suggested running enrichment and risk scoring in parallel. That is not possible, because risk scoring reads enrichment's output.)
 
 \textbf{Recommendation:} run underwriting as an asynchronous batch job. The applicant gets an instant "application received" response, which needs no model call. Cases referred to a human wait for an underwriter in any case, so faster model calls would not speed them up.
 
 Two ways to run the batch, with different turnaround:
 
 \begin{enumerate}
-\item \textbf{Standard API, overnight.} Run the current pipeline case by case (or several cases in parallel) on a schedule. 10,000 cases a month is about 330 a day (about 450 on working days only). At the measured 10.5 s per case that is 1 to 1.3 hours of calls run one at a time, so a nightly run needs no parallelism. Cost stays at about \$0.031 per case. The code works this way today.
+\item \textbf{Standard API, overnight.} Run the current pipeline case by case (or several cases in parallel) on a schedule. 10,000 cases a month is about 330 a day (about 450 on working days only). At the measured 10.3 s per case that is 1 to 1.3 hours of calls run one at a time, so a nightly run needs no parallelism. Cost stays at about \$0.032 per case. The code works this way today.
 \item \textbf{Message Batches API, half price.} The four steps depend on each other, so a case cannot go in one batch. Instead, batch one stage across all of the day's cases: submit every intake request, wait for the batch, then submit every enrichment request, and so on. That is four batches in a row. Anthropic says most batches finish within an hour, but a batch can take up to 24 hours, so the worst case is four days, not hours. The cost falls to about \$0.016 per case. This needs a different orchestrator: the current one calls the model synchronously and retries in-process, which does not fit batch semantics. A failed request in a batch would be resubmitted in the next stage's batch, and the retry and escalation rules would apply per stage.
 \end{enumerate}
 For a normal underwriting turnaround (a decision the next working day), option 1 is the safer fit. Option 2 suits a back-office queue where several days is acceptable.
@@ -1426,7 +1475,7 @@ For a normal underwriting turnaround (a decision the next working day), option 1
 These are options, none of them measured here. Each would need an eval before adoption.
 
 \begin{enumerate}
-\item \textbf{A smaller model for the simple steps.} Intake is extraction, and Haiku 5.5 would very likely handle it. Re-pricing the measured tokens on Haiku gives \$0.0008 per case instead of \$0.031, a 97\% saving. Its latency and quality on these prompts were not measured, and token counts would differ by model. Keep Opus 5.5 for risk scoring and recommendation until an eval shows Haiku matches it there.
+\item \textbf{A smaller model for the simple steps.} Intake is extraction, and Haiku 5.5 would very likely handle it. Re-pricing the measured tokens on Haiku gives \$0.0008 per case instead of \$0.032, a 97\% saving. Its latency and quality on these prompts were not measured, and token counts would differ by model. Keep Opus 5.5 for risk scoring and recommendation until an eval shows Haiku matches it there.
 \item \textbf{Fast mode on Opus 5.5} generates output up to 2.5 times faster, at twice the price (\$8 / \$40 per million). Outputs here are short (about 170 tokens per call), so most of each call is fixed overhead, and fast mode would not get four sequential calls under 5 s.
 \item \textbf{Fewer calls.} Merging risk scoring and recommendation into one call removes about a quarter of the latency. It also weakens the separation the lab asks for, and it removes the separate scoring step that the policy guard checks the decision against. That check is a consistency check, not an independent one: the scoring prompt also states the 0.4 and 0.7 bands (see section 7).
 \end{enumerate}
@@ -1443,7 +1492,7 @@ A transient failure (timeout, rate limit, invalid output, or a decision that bre
 
 Failures are demonstrated three ways: \texttt{--inject-fault STEP=N} fails the first N model calls for a step before the request is sent; \texttt{--request-timeout 0.001} makes the real Anthropic SDK time out, which exercises the adapter that classifies SDK errors; and integration tests cover a credit bureau timing out mid-enrichment. With the default 60 s client timeout, a step that keeps timing out escalates after at most 3 $\times$ 60 s plus 1.5 s of backoff. Each backoff wait is traced, so it counts in the case's latency.
 
-The policy guard has a limit worth stating: it checks the decision against the risk score, and the score is model output too. It catches a decision that contradicts its own score (for example a denial at 0.55); it cannot catch a wrong score. It is also less independent than two separate steps suggest: the risk-scoring prompt states the 0.4 and 0.7 bands, so the scoring agent effectively chooses the band, and its rationales say so (``well into the high-risk band'' in figure 5b). The scores also sit near band centres or extremes (0.1, 0.5, 0.95). The guard therefore checks that two model calls agree: it catches a recommendation that contradicts its own score, but not a scorer that picks the wrong band. Removing the bands from the scoring prompt, or computing part of the score in code from the flood zone, credit band and undeclared claim count, would make the check independent. That change was not made, because it alters every model run shown in this report. Correct scores are checked by the evals (figure 2k), not by the guard. A decision that breaks the policy is raised as \texttt{PolicyViolationError}, so if it escalates, the reviewer sees a policy breach rather than a timeout.
+The policy guard has a limit worth stating: it checks the decision against the risk score, and the score is model output too. It catches a decision that contradicts its own score (for example a denial at 0.55); it cannot catch a wrong score. It is also less independent than two separate steps suggest: the risk-scoring prompt states the 0.4 and 0.7 bands, so the scoring agent effectively chooses the band, and its rationales say so (``well above the 0.7 threshold'' in figure 5b). The scores also sit near band centres or extremes (0.1, 0.5, 0.93). The guard therefore checks that two model calls agree: it catches a recommendation that contradicts its own score, but not a scorer that picks the wrong band. Removing the bands from the scoring prompt, or computing part of the score in code from the flood zone, credit band and undeclared claim count, would make the check independent. That change was not made, because it alters every model run shown in this report. Correct scores are checked by the evals (figure 2k), not by the guard. A decision that breaks the policy is raised as \texttt{PolicyViolationError}, so if it escalates, the reviewer sees a policy breach rather than a timeout.
 
 \evidence{7a}{Retry policy and loop (\texttt{src/underwriting/pipeline/retry.py}).}
 \begin{lstlisting}[style=py]
@@ -1828,6 +1877,12 @@ The model fallback cannot help when the problem is the provider: an Anthropic ou
 
 Risk scoring and recommendation still never fall back, to another model or another provider. During a full Anthropic outage the case is therefore still referred to a human, but the human receives a validated profile and the enriched records rather than a raw application, and the trace shows which provider produced each step: \texttt{model} names the Azure model and \texttt{fallback\_from} reads ``Anthropic failed: \ldots''. The fallback is off by default and turned on with \texttt{uw run --fallback-provider azure-openai}; it is configured by \texttt{AZURE\_OPENAI\_ENDPOINT}, \texttt{AZURE\_OPENAI\_API\_KEY}, \texttt{AZURE\_OPENAI\_DEPLOYMENT} and \texttt{AZURE\_OPENAI\_API\_VERSION}, and each Azure span is priced on the model the deployment runs. A missing setting or an unpriced model stops the run before any call is made.
 
+\textbf{Model and price.} The deployment runs \texttt{gpt-6.1-sol}. Each Azure call is priced at OpenAI's published list rates for that model, \$2.00 per million input tokens and \$10.00 per million output tokens, on the assumption that Azure's Global Standard rates match; a regional deployment can cost more. The run in figure 7n is costed on those rates.
+
+\textbf{Personal data.} With the fallback on, applicant data reaches a second vendor, so less of it is sent. The model never needs the full national ID: intake takes it from the submitted form. The intake prompt therefore carries the form's national ID masked (\texttt{***-**-6789}), for every provider, and the form check compares only its last four characters (figure 2l). Enrichment already masked it. What remains: the applicant's name, date of birth and address still go to the model, as they must for extraction, and an ID typed into the free-text part of an application is not masked. Using a second vendor for real applications would need the same data-processing terms as the first.
+
+\textbf{Evaluated, not assumed.} The fallback model runs on prompts written and tested with Claude, and enrichment's conflicts are what deny APP-002, so the Azure deployment is held to the same paid checks as Claude (figure 7p): exact intake facts, the declared claim, the flood-zone note and its absence, each undeclared claim, no conflict for a clean or fully declared history, and, with Azure doing intake and enrichment and Claude scoring and deciding, the expected decision for all three applications. Three applications show that it misses none of the known conflicts; they cannot show how often it would miss one on real applications, the same limit section 9 states for Haiku.
+
 \evidence{7l}{Azure OpenAI adapter (\texttt{src/underwriting/adapters/azure\_openai\_llm.py}): settings read from the environment (the key is never printed), the error classification, and one strict-schema Chat Completions call per request.}
 \begin{lstlisting}[style=py]
 """Azure OpenAI adapter (M14): the only module that imports the OpenAI SDK.
@@ -1883,8 +1938,9 @@ def resource_url(endpoint: str) -> str:
 class AzureOpenAISettings:
     """Where the fallback deployment is and how to price it. The key is never printed.
 
-    ``model`` is the model the deployment runs (``gpt-4.1-mini``), used to price each
-    call; it defaults to the deployment name, which in Foundry is often the same.
+    ``model`` is the model the deployment runs (``gpt-6.1-sol`` in this project), used
+    to price each call; it defaults to the deployment name, which in Foundry is often
+    the same.
     """
 
     endpoint: str
@@ -2072,7 +2128,7 @@ def fallback_clients_by_step(
 \end{lstlisting}
 
 \begin{landscape}
-\evidence{7n}{Provider fallback against a real provider failure: \texttt{ANTHROPIC\_API\_KEY=invalid uw run --show-trace --trace-dir /tmp/uw --fallback-model claude-haiku-5-5 --fallback-provider azure-openai data/applications/app\_001\_low\_risk.json}. Anthropic rejects the key, so Haiku is skipped and Azure OpenAI answers intake and enrichment (the \texttt{fallback:} lines). Risk scoring is not answered by Azure: the rejected key is a permanent error, so it fails once, without a retry, and the case is referred to a human.}
+\evidence{7n}{Provider fallback against a real provider failure: \texttt{ANTHROPIC\_API\_KEY=invalid uw run --show-trace --trace-dir /tmp/uw --fallback-model claude-haiku-5-5 --fallback-provider azure-openai data/applications/app\_001\_low\_risk.json}. Anthropic rejects the key (401, \texttt{ProviderUnavailableError}), so Haiku is skipped and the Azure deployment (\texttt{gpt-6.1-sol}) answers intake and enrichment: each span shows a \texttt{fallback:} line naming the Anthropic error and the model that answered. Risk scoring is not answered by Azure: the rejected key is a permanent error, so it fails once, without a retry or backoff, and the orchestrator refers the case to a human with the failed step recorded. The run takes 4.4 s and costs \$0.0033, all of it the two Azure calls.}
 \begin{center}
 \shot{07p.png}{0.74}
 \end{center}
@@ -2085,13 +2141,20 @@ def fallback_clients_by_step(
 \end{center}
 \end{landscape}
 
+\begin{landscape}
+\evidence{7p}{Azure OpenAI fallback evaluated against the real deployment: \texttt{pytest -m slow -v tests/eval/test\_real\_azure\_fallback.py} (17 passed). Intake and enrichment run on \texttt{gpt-6.1-sol} with the same prompts and schemas as Claude; free text is judged for meaning by the Claude grader; the last three tests run each sample application with Azure intake and enrichment and Claude risk scoring and recommendation, and get approve, deny and refer.}
+\begin{center}
+\shot{07r.png}{0.74}
+\end{center}
+\end{landscape}
+
 \clearpage
 \begin{landscape}
 \clearpage
 \section{Continuous integration}
 GitHub Actions runs on every push and pull request. No step calls a paid API.
 
-\evidence{8a}{Green run of the final commit on \texttt{main}, on Python 3.12 and 3.14, with the test step expanded: format check, lint, \texttt{mypy --strict}, 916 tests at 100\% coverage (gate 90\%), and \texttt{pip-audit}. The Anthropic SDK is pinned to 2.16.0 and the OpenAI SDK to 3.63.0, so local and CI runs use the same SDKs and the same test count.}
+\evidence{8a}{Green run of the final commit on \texttt{main}, on Python 3.12 and 3.14, with the test step expanded: format check, lint, \texttt{mypy --strict}, 920 tests at 100\% coverage (gate 90\%), and \texttt{pip-audit}. The Anthropic SDK is pinned to 2.16.0 and the OpenAI SDK to 3.63.0, so local and CI runs use the same SDKs and the same test count.}
 \begin{center}
 \shot{08a_v3.png}{0.55}
 
@@ -2199,7 +2262,7 @@ uw compare traces/routing/all-opus traces/routing/mixed traces/routing/all-haiku
 \begin{center}\includegraphics[width=\linewidth,height=0.45\textheight,keepaspectratio]{09b.png}\end{center}
 
 \subsection*{Results}
-Section 9 used its own set of runs: each configuration ran the three applications again into its own trace folder. That is why the all-opus baseline here (\$0.0303 per case, 10.5 s mean) differs slightly from the section 6 figures (\$0.0305, 10.8 s), which come from the final headline runs.
+Section 9 used its own set of runs: each configuration ran the three applications again into its own trace folder. That is why the all-opus baseline here (\$0.0303 per case, 10.5 s mean) differs slightly from the section 6 figures (\$0.0316, 10.3 s), which come from the final headline runs.
 
 \begin{center}\small
 \begin{tabularx}{\linewidth}{@{}>{\raggedright\arraybackslash}X r r r r l r l@{}}
@@ -2235,7 +2298,7 @@ Every span succeeded on its first attempt; no configuration needed a retry or es
 
 \subsection*{What the numbers say}
 \begin{itemize}
-\item \textbf{Mixed routing halves the cost and kept every decision in this sample.} Moving intake and enrichment to Haiku cut the cost per case by 48\%, from \$0.030 to \$0.016; nearly all of what remains is the two Opus judgement steps. Its mean latency was 1.9 s lower in these runs, but that difference is not reliable: latency varies a lot from run to run. Figure 9a shows a mixed run whose Haiku enrichment call took 4.3 s, with the whole case taking 12.2 s, slower than the 11.5 s all-Opus run of the same application in figure 5b. Three runs per configuration cannot measure a latency difference.
+\item \textbf{Mixed routing halves the cost and kept every decision in this sample.} Moving intake and enrichment to Haiku cut the cost per case by 48\%, from \$0.030 to \$0.016; nearly all of what remains is the two Opus judgement steps. Its mean latency was 1.9 s lower in these runs, but that difference is not reliable: latency varies a lot from run to run. Figure 9a shows a mixed run whose Haiku enrichment call took 4.3 s, with the whole case taking 12.2 s, slower than the 11.3 s all-Opus run of the same application in figure 5b. Three runs per configuration cannot measure a latency difference.
 \item \textbf{Token counts barely moved.} Haiku used the same input tokens and a similar number of output tokens, so the saving comes from the price per token (40 times lower), not from shorter answers. This confirms section 6's estimate: re-pricing Opus tokens on Haiku predicted \$0.0008 per case for all-Haiku, and the measured figure is \$0.0007.
 \item \textbf{All-Haiku agreed on all three decisions, but its risk scores moved.} Haiku scored the high-risk application at 0.92 (Opus: 0.95) and the borderline one at 0.45 (Opus: 0.50). Both stayed in the same policy band, so the decisions match. But 0.45 is close to the 0.4 approve threshold: a small further shift would let the policy guard allow an approval that Opus would not have reached.
 \item \textbf{No configuration is real-time.} Even all-Haiku has a p95 of 7.1 s against the 5 s limit, because the four calls still run in sequence. Section 6's verdict stands: run underwriting as a batch job.
